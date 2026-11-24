@@ -1,0 +1,94 @@
+// Package memory implements an in-memory BlobStore with optional AES-256-GCM
+// encryption at rest and SHA-256 integrity checks.
+package memory
+
+import (
+	"context"
+	"sync"
+
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
+)
+
+type blobEntry struct {
+	ciphertext []byte
+	plainSHA   string
+}
+
+// BlobStore is a thread-safe in-memory implementation of storage.BlobStore.
+type BlobStore struct {
+	mu     sync.RWMutex
+	aesKey []byte
+	blobs  map[string]blobEntry
+}
+
+// NewBlobStore creates an in-memory BlobStore. If aesKey is 32 bytes, blobs are
+// encrypted at rest using AES-256-GCM.
+func NewBlobStore(aesKey []byte) (*BlobStore, error) {
+	if len(aesKey) != 0 && len(aesKey) != 32 {
+		return nil, crypto.ErrInvalidKeySize
+	}
+	var keyCopy []byte
+	if len(aesKey) == 32 {
+		keyCopy = append([]byte(nil), aesKey...)
+	}
+	return &BlobStore{
+		aesKey: keyCopy,
+		blobs:  make(map[string]blobEntry),
+	}, nil
+}
+
+// Put stores data (encrypting if configured) and returns its plaintext SHA-256 and size.
+func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int64, error) {
+	plainSHA := crypto.SHA256Hex(data)
+	stored := append([]byte(nil), data...)
+	if len(s.aesKey) == 32 {
+		enc, err := crypto.EncryptAESGCM(s.aesKey, data)
+		if err != nil {
+			return "", 0, err
+		}
+		stored = enc
+	}
+	s.mu.Lock()
+	s.blobs[key] = blobEntry{ciphertext: stored, plainSHA: plainSHA}
+	s.mu.Unlock()
+	return plainSHA, int64(len(data)), nil
+}
+
+// Get retrieves, decrypts (if encrypted), and SHA-256 verifies the blob for key.
+func (s *BlobStore) Get(_ context.Context, key string) ([]byte, error) {
+	s.mu.RLock()
+	entry, ok := s.blobs[key]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, storage.ErrBlobNotFound
+	}
+	plain := entry.ciphertext
+	if len(s.aesKey) == 32 {
+		dec, err := crypto.DecryptAESGCM(s.aesKey, entry.ciphertext)
+		if err != nil {
+			return nil, storage.ErrBlobTampered
+		}
+		plain = dec
+	}
+	if crypto.SHA256Hex(plain) != entry.plainSHA {
+		return nil, storage.ErrBlobTampered
+	}
+	return append([]byte(nil), plain...), nil
+}
+
+// Delete removes the blob for key.
+func (s *BlobStore) Delete(_ context.Context, key string) error {
+	s.mu.Lock()
+	delete(s.blobs, key)
+	s.mu.Unlock()
+	return nil
+}
+
+// Exists reports whether key is stored.
+func (s *BlobStore) Exists(_ context.Context, key string) (bool, error) {
+	s.mu.RLock()
+	_, ok := s.blobs[key]
+	s.mu.RUnlock()
+	return ok, nil
+}

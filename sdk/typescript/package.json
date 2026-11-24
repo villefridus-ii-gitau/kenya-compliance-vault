@@ -1,0 +1,7 @@
+{
+  "name": "@kenya-compliance-vault/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TypeScript SDK client for Kenya Compliance Vault (DPA 2019 / ODPC & SignuDoc/KICA §83P E-Sign)",
+  "main": "index.ts"
+}

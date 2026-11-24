@@ -1,0 +1,433 @@
+// Package nosql implements store.Store over a generic document CollectionStore
+// abstraction (compatible with MongoDB, Redis JSON, CouchDB, DynamoDB, or in-memory).
+package nosql
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"sync"
+
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+)
+
+// CollectionStore abstracts any document/key-value backend storing JSON documents.
+type CollectionStore interface {
+	Upsert(ctx context.Context, collection, id string, doc []byte) error
+	Get(ctx context.Context, collection, id string) ([]byte, error)
+	List(ctx context.Context, collection string) ([][]byte, error)
+	Close() error
+}
+
+// MemoryCollectionStore is a thread-safe in-memory CollectionStore for tests and lightweight embeds.
+type MemoryCollectionStore struct {
+	mu   sync.RWMutex
+	cols map[string]map[string][]byte
+}
+
+// NewMemoryCollectionStore initializes an empty MemoryCollectionStore.
+func NewMemoryCollectionStore() *MemoryCollectionStore {
+	return &MemoryCollectionStore{cols: make(map[string]map[string][]byte)}
+}
+
+func (m *MemoryCollectionStore) Upsert(_ context.Context, collection, id string, doc []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.cols[collection]; !ok {
+		m.cols[collection] = make(map[string][]byte)
+	}
+	m.cols[collection][id] = append([]byte(nil), doc...)
+	return nil
+}
+
+func (m *MemoryCollectionStore) Get(_ context.Context, collection, id string) ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.cols[collection]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	doc, ok := c[id]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return append([]byte(nil), doc...), nil
+}
+
+func (m *MemoryCollectionStore) List(_ context.Context, collection string) ([][]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.cols[collection]
+	if !ok {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([][]byte, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, append([]byte(nil), c[k]...))
+	}
+	return out, nil
+}
+
+func (m *MemoryCollectionStore) Close() error { return nil }
+
+// Store implements store.Store backed by a CollectionStore.
+type Store struct {
+	driverName string
+	colStore   CollectionStore
+}
+
+// NewStore wraps any CollectionStore as a full store.Store.
+func NewStore(driverName string, cs CollectionStore) *Store {
+	if driverName == "" {
+		driverName = "nosql"
+	}
+	return &Store{driverName: driverName, colStore: cs}
+}
+
+// NewMemoryStore creates an in-memory NoSQL store.Store ready for immediate use.
+func NewMemoryStore() *Store {
+	return NewStore("memory", NewMemoryCollectionStore())
+}
+
+func (s *Store) Migrate(context.Context) error { return nil }
+func (s *Store) DriverInfo() string            { return "nosql:" + s.driverName }
+func (s *Store) Close() error                  { return s.colStore.Close() }
+
+func putDoc[T any](ctx context.Context, cs CollectionStore, col, id string, v *T) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return cs.Upsert(ctx, col, id, b)
+}
+
+func getDoc[T any](ctx context.Context, cs CollectionStore, col, id string) (*T, error) {
+	raw, err := cs.Get(ctx, col, id)
+	if err != nil {
+		return nil, err
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func listDocs[T any](ctx context.Context, cs CollectionStore, col string) ([]*T, error) {
+	rows, err := cs.List(ctx, col)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*T, 0, len(rows))
+	for _, raw := range rows {
+		var item T
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, err
+		}
+		out = append(out, &item)
+	}
+	return out, nil
+}
+
+func applyWindow[T any](items []*T, f store.Filter) []*T {
+	start := f.Offset
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(items) {
+		return []*T{}
+	}
+	end := len(items)
+	if f.Limit > 0 && start+f.Limit < end {
+		end = start + f.Limit
+	}
+	return items[start:end]
+}
+
+func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
+	return putDoc(ctx, s.colStore, "documents", doc.ID, doc)
+}
+func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
+	doc, err := getDoc[store.Document](ctx, s.colStore, "documents", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && doc.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return doc, nil
+}
+func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Document, error) {
+	all, err := listDocs[store.Document](ctx, s.colStore, "documents")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.Document
+	for _, d := range all {
+		if f.TenantID != "" && d.TenantID != f.TenantID {
+			continue
+		}
+		if f.Category != "" && d.Category != f.Category {
+			continue
+		}
+		if f.SubjectID != "" && d.OwnerID != f.SubjectID {
+			continue
+		}
+		out = append(out, d)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
+	return putDoc(ctx, s.colStore, "envelopes", env.ID, env)
+}
+func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.Envelope, error) {
+	env, err := getDoc[store.Envelope](ctx, s.colStore, "envelopes", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && env.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return env, nil
+}
+func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*store.Envelope, error) {
+	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range all {
+		if e.ExternalID != "" && e.ExternalID == externalID {
+			return e, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
+	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.Envelope
+	for _, e := range all {
+		if f.TenantID != "" && e.TenantID != f.TenantID {
+			continue
+		}
+		if f.Status != "" && string(e.Status) != f.Status {
+			continue
+		}
+		out = append(out, e)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error {
+	return putDoc(ctx, s.colStore, "consents", rec.ID, rec)
+}
+func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.ConsentRecord, error) {
+	rec, err := getDoc[store.ConsentRecord](ctx, s.colStore, "consents", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && rec.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return rec, nil
+}
+func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.ConsentRecord, error) {
+	all, err := listDocs[store.ConsentRecord](ctx, s.colStore, "consents")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.ConsentRecord
+	for _, c := range all {
+		if f.TenantID != "" && c.TenantID != f.TenantID {
+			continue
+		}
+		if f.SubjectID != "" && c.SubjectID != f.SubjectID {
+			continue
+		}
+		if f.Purpose != "" && c.Purpose != f.Purpose {
+			continue
+		}
+		if f.Status != "" && string(c.Status) != f.Status {
+			continue
+		}
+		out = append(out, c)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
+	return putDoc(ctx, s.colStore, "dsar_requests", req.ID, req)
+}
+func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRequest, error) {
+	req, err := getDoc[store.DSARRequest](ctx, s.colStore, "dsar_requests", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && req.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return req, nil
+}
+func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
+	all, err := listDocs[store.DSARRequest](ctx, s.colStore, "dsar_requests")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.DSARRequest
+	for _, d := range all {
+		if f.TenantID != "" && d.TenantID != f.TenantID {
+			continue
+		}
+		if f.SubjectID != "" && d.SubjectID != f.SubjectID {
+			continue
+		}
+		if f.Status != "" && string(d.Status) != f.Status {
+			continue
+		}
+		out = append(out, d)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error {
+	return putDoc(ctx, s.colStore, "breaches", inc.ID, inc)
+}
+func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.BreachIncident, error) {
+	inc, err := getDoc[store.BreachIncident](ctx, s.colStore, "breaches", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && inc.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return inc, nil
+}
+func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
+	all, err := listDocs[store.BreachIncident](ctx, s.colStore, "breaches")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.BreachIncident
+	for _, b := range all {
+		if f.TenantID != "" && b.TenantID != f.TenantID {
+			continue
+		}
+		if f.Status != "" && b.Status != f.Status {
+			continue
+		}
+		out = append(out, b)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer) error {
+	return putDoc(ctx, s.colStore, "transfers", tr.ID, tr)
+}
+func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
+	all, err := listDocs[store.CrossBorderTransfer](ctx, s.colStore, "transfers")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.CrossBorderTransfer
+	for _, t := range all {
+		if f.TenantID != "" && t.TenantID != f.TenantID {
+			continue
+		}
+		out = append(out, t)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPolicy) error {
+	return putDoc(ctx, s.colStore, "retention_policies", pol.ID, pol)
+}
+func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*store.RetentionPolicy, error) {
+	pol, err := getDoc[store.RetentionPolicy](ctx, s.colStore, "retention_policies", id)
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && pol.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return pol, nil
+}
+func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*store.RetentionPolicy, error) {
+	all, err := listDocs[store.RetentionPolicy](ctx, s.colStore, "retention_policies")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.RetentionPolicy
+	for _, p := range all {
+		if f.TenantID != "" && p.TenantID != f.TenantID {
+			continue
+		}
+		if f.Category != "" && p.Category != f.Category {
+			continue
+		}
+		out = append(out, p)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) error {
+	return putDoc(ctx, s.colStore, "licenses", lic.ID, lic)
+}
+func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.ComplianceLicense, error) {
+	all, err := listDocs[store.ComplianceLicense](ctx, s.colStore, "licenses")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.ComplianceLicense
+	for _, l := range all {
+		if f.TenantID != "" && l.TenantID != f.TenantID {
+			continue
+		}
+		if f.EntityID != "" && l.EntityID != f.EntityID {
+			continue
+		}
+		if f.Status != "" && l.Status != f.Status {
+			continue
+		}
+		out = append(out, l)
+	}
+	return applyWindow(out, f), nil
+}
+
+func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	key := fmt.Sprintf("%020d_%s", entry.Sequence, entry.ID)
+	return putDoc(ctx, s.colStore, "audit_log", key, entry)
+}
+func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID})
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, store.ErrNotFound
+	}
+	return list[len(list)-1], nil
+}
+func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	all, err := listDocs[store.AuditEntry](ctx, s.colStore, "audit_log")
+	if err != nil {
+		return nil, err
+	}
+	var out []*store.AuditEntry
+	for _, a := range all {
+		if f.TenantID != "" && a.TenantID != f.TenantID {
+			continue
+		}
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
+	return applyWindow(out, f), nil
+}

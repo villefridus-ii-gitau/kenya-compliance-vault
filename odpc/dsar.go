@@ -1,0 +1,173 @@
+package odpc
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+)
+
+// SubmitDSARRequest captures a data subject request under Kenya DPA §§26–36.
+type SubmitDSARRequest struct {
+	TenantID  string          `json:"tenant_id"`
+	SubjectID string          `json:"subject_id"`
+	RightType store.DSARRight `json:"right_type"`
+	Details   string          `json:"details,omitempty"`
+	ActorID   string          `json:"actor_id,omitempty"`
+}
+
+// DSARService manages Data Subject Access, Rectification, Erasure, Objection,
+// Restriction, and Portability workflows with statutory ODPC deadlines.
+type DSARService struct {
+	store store.Store
+	audit *audit.Logger
+}
+
+// NewDSARService creates a DSARService backed by st and aud.
+func NewDSARService(st store.Store, aud *audit.Logger) *DSARService {
+	return &DSARService{store: st, audit: aud}
+}
+
+// Submit registers a new DSAR and sets its statutory SLA deadline (7 days for access/objection,
+// 14 days for rectification/erasure/restriction/portability under ODPC General Regulations).
+func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store.DSARRequest, error) {
+	if strings.TrimSpace(req.SubjectID) == "" {
+		return nil, fmt.Errorf("subject_id is required")
+	}
+	slaDays := 14
+	switch req.RightType {
+	case store.RightAccess, store.RightObjection:
+		slaDays = 7
+	case store.RightRectification, store.RightErasure, store.RightRestriction, store.RightPortability:
+		slaDays = 14
+	default:
+		return nil, fmt.Errorf("unsupported DSAR right_type %q", req.RightType)
+	}
+
+	now := time.Now().UTC()
+	rec := &store.DSARRequest{
+		ID:          crypto.RandomID("dsar"),
+		TenantID:    req.TenantID,
+		SubjectID:   req.SubjectID,
+		RightType:   req.RightType,
+		Status:      store.DSARReceived,
+		Details:     req.Details,
+		SubmittedAt: now,
+		DueAt:       now.Add(time.Duration(slaDays) * 24 * time.Hour),
+	}
+	if err := s.store.SaveDSAR(ctx, rec); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		actor := req.ActorID
+		if actor == "" {
+			actor = req.SubjectID
+		}
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: req.TenantID, ActorID: actor, Action: "odpc.dsar.submitted",
+			ResourceType: "dsar", ResourceID: rec.ID,
+			Details: map[string]any{"right_type": req.RightType, "due_at": rec.DueAt},
+		})
+	}
+	return rec, nil
+}
+
+// Complete marks a DSAR as fulfilled with a response summary and optional export payload.
+func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string, exportPayload map[string]any, actorID string) (*store.DSARRequest, error) {
+	rec, err := s.store.GetDSAR(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	rec.Status = store.DSARCompleted
+	rec.CompletedAt = &now
+	rec.ResponseSummary = summary
+	rec.ExportPayload = exportPayload
+	if err := s.store.SaveDSAR(ctx, rec); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: tenantID, ActorID: actorID, Action: "odpc.dsar.completed",
+			ResourceType: "dsar", ResourceID: rec.ID,
+			Details: map[string]any{"right_type": rec.RightType},
+		})
+	}
+	return rec, nil
+}
+
+// Reject marks a DSAR as rejected with a statutory justification (DPA §26 / Reg. 12).
+func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID string) (*store.DSARRequest, error) {
+	if strings.TrimSpace(reason) == "" {
+		return nil, fmt.Errorf("rejection reason is required under ODPC regulations")
+	}
+	rec, err := s.store.GetDSAR(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	rec.Status = store.DSARRejected
+	rec.CompletedAt = &now
+	rec.RejectionReason = reason
+	if err := s.store.SaveDSAR(ctx, rec); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: tenantID, ActorID: actorID, Action: "odpc.dsar.rejected",
+			ResourceType: "dsar", ResourceID: rec.ID,
+			Details: map[string]any{"reason": reason},
+		})
+	}
+	return rec, nil
+}
+
+// BuildPortabilityExport generates a structured, machine-readable JSON data
+// portability package for subjectID (Kenya DPA §26 / General Regulations).
+func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subjectID string) (map[string]any, error) {
+	consents, err := s.store.ListConsents(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	if err != nil {
+		return nil, err
+	}
+	docs, err := s.store.ListDocuments(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	if err != nil {
+		return nil, err
+	}
+	dsars, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"schema":       "ke.odpc.data-portability.v1",
+		"generated_at": time.Now().UTC().Format(time.RFC3339),
+		"tenant_id":    tenantID,
+		"subject_id":   subjectID,
+		"consents":     consents,
+		"documents":    docs,
+		"dsar_history": dsars,
+	}, nil
+}
+
+// ListOverdue returns open DSARs whose statutory DueAt deadline has passed as of now.
+func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time.Time) ([]*store.DSARRequest, error) {
+	all, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID})
+	if err != nil {
+		return nil, err
+	}
+	var overdue []*store.DSARRequest
+	for _, r := range all {
+		if (r.Status == store.DSARReceived || r.Status == store.DSARInReview) && now.After(r.DueAt) {
+			overdue = append(overdue, r)
+		}
+	}
+	return overdue, nil
+}
+
+// List returns DSAR records matching f.
+func (s *DSARService) List(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
+	return s.store.ListDSARs(ctx, f)
+}

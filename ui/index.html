@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kenya Compliance Vault — ODPC &amp; SignuDoc E-Sign Studio</title>
+  <style>
+    :root { --bg:#0b1220; --card:#162032; --border:#2b3a55; --accent:#10b981; --warn:#f59e0b; --text:#f8fafc; --muted:#94a3b8; }
+    body { font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); margin:0; padding:24px; }
+    h1 { margin:0 0 6px; font-size:1.5rem; }
+    .sub { color:var(--muted); margin-bottom:20px; font-size:0.9rem; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:16px; margin-bottom:18px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+    textarea, input, select { width:100%; box-sizing:border-box; background:#09101d; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:ui-monospace, monospace; font-size:0.84rem; margin-top:6px; }
+    button { background:var(--accent); color:#052e16; border:none; border-radius:6px; padding:9px 14px; font-weight:700; cursor:pointer; margin-top:10px; }
+    pre { background:#09101d; border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; max-height:280px; font-size:0.78rem; }
+  </style>
+</head>
+<body>
+  <h1>Kenya Compliance Vault — ODPC DPA 2019 &amp; SignuDoc E-Sign Studio</h1>
+  <p class="sub">Self-hosted Kenya DPA 2019 / ODPC compliance engine, KICA §83P e-signatures, AES-256-GCM vault, and hash-chained audit verification.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h3>ODPC Readiness &amp; Audit Chain</h3>
+      <input id="tenantInput" value="gck" placeholder="Tenant ID" />
+      <button onclick="checkReadiness()">Run ODPC Readiness Check</button>
+      <pre id="readinessOut">Click "Run ODPC Readiness Check"...</pre>
+    </div>
+
+    <div class="card">
+      <h3>Kenya PII / PHI Redactor (DPA §25)</h3>
+      <textarea id="redactInput" rows="5">{"full_name":"Jane Wanjiku","national_id":"32109876","phone":"0712345678","note":"KRA A012345678Z"}</textarea>
+      <button onclick="runRedact()">Scrub Kenya PII</button>
+      <pre id="redactOut">Click "Scrub Kenya PII"...</pre>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Consent Capture (DPA §§32–33)</h3>
+      <input id="subjInput" value="P10023" placeholder="Subject ID" />
+      <input id="purposeInput" value="home_care" placeholder="Purpose" />
+      <button onclick="grantConsent()">Grant Explicit Consent</button>
+      <pre id="consentOut">Grant consent to inspect proof record...</pre>
+    </div>
+
+    <div class="card">
+      <h3>Predefined API Routes &amp; Self-Verify</h3>
+      <button onclick="runVerify()">Run End-to-End Verification Suite</button>
+      <pre id="verifyOut">Click "Run End-to-End Verification Suite"...</pre>
+    </div>
+  </div>
+
+  <script>
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    async function checkReadiness() {
+      const t = encodeURIComponent(document.getElementById('tenantInput').value || 'default');
+      const [r1, r2] = await Promise.all([
+        fetch('/v1/compliance/readiness?tenant_id=' + t).then(r => r.json()),
+        fetch('/v1/audit/verify?tenant_id=' + t).then(r => r.json())
+      ]);
+      document.getElementById('readinessOut').textContent = JSON.stringify({ readiness: r1, audit_chain: r2 }, null, 2);
+    }
+
+    async function runRedact() {
+      const payload = JSON.parse(document.getElementById('redactInput').value);
+      const res = await fetch('/v1/redact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payload })
+      }).then(r => r.json());
+      document.getElementById('redactOut').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function grantConsent() {
+      const res = await fetch('/v1/consents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenant_id: document.getElementById('tenantInput').value || 'default',
+          subject_id: document.getElementById('subjInput').value,
+          purpose: document.getElementById('purposeInput').value,
+          policy_version: '2026-v1'
+        })
+      }).then(r => r.json());
+      document.getElementById('consentOut').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function runVerify() {
+      const res = await fetch('/v1/verify/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tenant_id: document.getElementById('tenantInput').value || 'studio-verify' })
+      }).then(r => r.json());
+      document.getElementById('verifyOut').textContent = JSON.stringify(res, null, 2);
+    }
+  </script>
+</body>
+</html>

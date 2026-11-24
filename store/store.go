@@ -1,0 +1,184 @@
+package store
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrNotFound is returned when a requested compliance record does not exist.
+var ErrNotFound = errors.New("record not found")
+
+// Filter constrains list queries across Store implementations.
+type Filter struct {
+	TenantID  string
+	SubjectID string
+	Status    string
+	Category  string
+	Purpose   string
+	EntityID  string
+	Limit     int
+	Offset    int
+}
+
+// Store defines the database-agnostic persistence interface for Kenya Compliance Vault.
+// Callers may use a shared host application database (store/sql.NewFromStdDB), a
+// separate dedicated SQL database (store/sql.Open), a hybrid SplitStore, or a NoSQL store.
+type Store interface {
+	Migrate(ctx context.Context) error
+	DriverInfo() string
+	Close() error
+
+	SaveDocument(ctx context.Context, doc *Document) error
+	GetDocument(ctx context.Context, tenantID, id string) (*Document, error)
+	ListDocuments(ctx context.Context, f Filter) ([]*Document, error)
+
+	SaveEnvelope(ctx context.Context, env *Envelope) error
+	GetEnvelope(ctx context.Context, tenantID, id string) (*Envelope, error)
+	GetEnvelopeByExternalID(ctx context.Context, externalID string) (*Envelope, error)
+	ListEnvelopes(ctx context.Context, f Filter) ([]*Envelope, error)
+
+	SaveConsent(ctx context.Context, rec *ConsentRecord) error
+	GetConsent(ctx context.Context, tenantID, id string) (*ConsentRecord, error)
+	ListConsents(ctx context.Context, f Filter) ([]*ConsentRecord, error)
+
+	SaveDSAR(ctx context.Context, req *DSARRequest) error
+	GetDSAR(ctx context.Context, tenantID, id string) (*DSARRequest, error)
+	ListDSARs(ctx context.Context, f Filter) ([]*DSARRequest, error)
+
+	SaveBreach(ctx context.Context, inc *BreachIncident) error
+	GetBreach(ctx context.Context, tenantID, id string) (*BreachIncident, error)
+	ListBreaches(ctx context.Context, f Filter) ([]*BreachIncident, error)
+
+	SaveTransfer(ctx context.Context, tr *CrossBorderTransfer) error
+	ListTransfers(ctx context.Context, f Filter) ([]*CrossBorderTransfer, error)
+
+	SaveRetentionPolicy(ctx context.Context, pol *RetentionPolicy) error
+	GetRetentionPolicy(ctx context.Context, tenantID, id string) (*RetentionPolicy, error)
+	ListRetentionPolicies(ctx context.Context, f Filter) ([]*RetentionPolicy, error)
+
+	SaveLicense(ctx context.Context, lic *ComplianceLicense) error
+	ListLicenses(ctx context.Context, f Filter) ([]*ComplianceLicense, error)
+
+	AppendAudit(ctx context.Context, entry *AuditEntry) error
+	GetLatestAudit(ctx context.Context, tenantID string) (*AuditEntry, error)
+	ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error)
+}
+
+// SplitStore routes operational compliance records to Primary (for example, the host
+// application's PostgreSQL database) while isolating immutable AuditEntry logs into
+// AuditStore (for example, a dedicated compliance/WORM database).
+type SplitStore struct {
+	Primary    Store
+	AuditStore Store
+}
+
+// NewSplitStore creates a hybrid Store that separates operational records from audit logs.
+func NewSplitStore(primary, auditStore Store) *SplitStore {
+	return &SplitStore{Primary: primary, AuditStore: auditStore}
+}
+
+func (s *SplitStore) Migrate(ctx context.Context) error {
+	if err := s.Primary.Migrate(ctx); err != nil {
+		return err
+	}
+	if s.AuditStore != nil && s.AuditStore != s.Primary {
+		return s.AuditStore.Migrate(ctx)
+	}
+	return nil
+}
+
+func (s *SplitStore) DriverInfo() string {
+	if s.AuditStore == nil || s.AuditStore == s.Primary {
+		return s.Primary.DriverInfo()
+	}
+	return "split(" + s.Primary.DriverInfo() + "+audit:" + s.AuditStore.DriverInfo() + ")"
+}
+
+func (s *SplitStore) Close() error {
+	err1 := s.Primary.Close()
+	if s.AuditStore != nil && s.AuditStore != s.Primary {
+		if err2 := s.AuditStore.Close(); err1 == nil {
+			return err2
+		}
+	}
+	return err1
+}
+
+func (s *SplitStore) SaveDocument(ctx context.Context, doc *Document) error {
+	return s.Primary.SaveDocument(ctx, doc)
+}
+func (s *SplitStore) GetDocument(ctx context.Context, tenantID, id string) (*Document, error) {
+	return s.Primary.GetDocument(ctx, tenantID, id)
+}
+func (s *SplitStore) ListDocuments(ctx context.Context, f Filter) ([]*Document, error) {
+	return s.Primary.ListDocuments(ctx, f)
+}
+func (s *SplitStore) SaveEnvelope(ctx context.Context, env *Envelope) error {
+	return s.Primary.SaveEnvelope(ctx, env)
+}
+func (s *SplitStore) GetEnvelope(ctx context.Context, tenantID, id string) (*Envelope, error) {
+	return s.Primary.GetEnvelope(ctx, tenantID, id)
+}
+func (s *SplitStore) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*Envelope, error) {
+	return s.Primary.GetEnvelopeByExternalID(ctx, externalID)
+}
+func (s *SplitStore) ListEnvelopes(ctx context.Context, f Filter) ([]*Envelope, error) {
+	return s.Primary.ListEnvelopes(ctx, f)
+}
+func (s *SplitStore) SaveConsent(ctx context.Context, rec *ConsentRecord) error {
+	return s.Primary.SaveConsent(ctx, rec)
+}
+func (s *SplitStore) GetConsent(ctx context.Context, tenantID, id string) (*ConsentRecord, error) {
+	return s.Primary.GetConsent(ctx, tenantID, id)
+}
+func (s *SplitStore) ListConsents(ctx context.Context, f Filter) ([]*ConsentRecord, error) {
+	return s.Primary.ListConsents(ctx, f)
+}
+func (s *SplitStore) SaveDSAR(ctx context.Context, req *DSARRequest) error {
+	return s.Primary.SaveDSAR(ctx, req)
+}
+func (s *SplitStore) GetDSAR(ctx context.Context, tenantID, id string) (*DSARRequest, error) {
+	return s.Primary.GetDSAR(ctx, tenantID, id)
+}
+func (s *SplitStore) ListDSARs(ctx context.Context, f Filter) ([]*DSARRequest, error) {
+	return s.Primary.ListDSARs(ctx, f)
+}
+func (s *SplitStore) SaveBreach(ctx context.Context, inc *BreachIncident) error {
+	return s.Primary.SaveBreach(ctx, inc)
+}
+func (s *SplitStore) GetBreach(ctx context.Context, tenantID, id string) (*BreachIncident, error) {
+	return s.Primary.GetBreach(ctx, tenantID, id)
+}
+func (s *SplitStore) ListBreaches(ctx context.Context, f Filter) ([]*BreachIncident, error) {
+	return s.Primary.ListBreaches(ctx, f)
+}
+func (s *SplitStore) SaveTransfer(ctx context.Context, tr *CrossBorderTransfer) error {
+	return s.Primary.SaveTransfer(ctx, tr)
+}
+func (s *SplitStore) ListTransfers(ctx context.Context, f Filter) ([]*CrossBorderTransfer, error) {
+	return s.Primary.ListTransfers(ctx, f)
+}
+func (s *SplitStore) SaveRetentionPolicy(ctx context.Context, pol *RetentionPolicy) error {
+	return s.Primary.SaveRetentionPolicy(ctx, pol)
+}
+func (s *SplitStore) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*RetentionPolicy, error) {
+	return s.Primary.GetRetentionPolicy(ctx, tenantID, id)
+}
+func (s *SplitStore) ListRetentionPolicies(ctx context.Context, f Filter) ([]*RetentionPolicy, error) {
+	return s.Primary.ListRetentionPolicies(ctx, f)
+}
+func (s *SplitStore) SaveLicense(ctx context.Context, lic *ComplianceLicense) error {
+	return s.Primary.SaveLicense(ctx, lic)
+}
+func (s *SplitStore) ListLicenses(ctx context.Context, f Filter) ([]*ComplianceLicense, error) {
+	return s.Primary.ListLicenses(ctx, f)
+}
+func (s *SplitStore) AppendAudit(ctx context.Context, entry *AuditEntry) error {
+	return s.AuditStore.AppendAudit(ctx, entry)
+}
+func (s *SplitStore) GetLatestAudit(ctx context.Context, tenantID string) (*AuditEntry, error) {
+	return s.AuditStore.GetLatestAudit(ctx, tenantID)
+}
+func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
+	return s.AuditStore.ListAudit(ctx, f)
+}

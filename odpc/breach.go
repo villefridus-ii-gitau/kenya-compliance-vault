@@ -1,0 +1,168 @@
+package odpc
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+)
+
+// ReportBreachRequest captures a personal data breach discovery under DPA §43.
+type ReportBreachRequest struct {
+	TenantID           string     `json:"tenant_id"`
+	ReportedByRole     string     `json:"reported_by_role,omitempty"` // controller or processor
+	Title              string     `json:"title"`
+	Description        string     `json:"description"`
+	DataCategories     []string   `json:"data_categories,omitempty"`
+	SensitiveData      bool       `json:"sensitive_data"`
+	AffectedCount      int        `json:"affected_count"`
+	RiskLevel          string     `json:"risk_level,omitempty"` // low, medium, high, critical
+	DiscoveredAt       *time.Time `json:"discovered_at,omitempty"`
+	MitigationMeasures string     `json:"mitigation_measures,omitempty"`
+	ActorID            string     `json:"actor_id,omitempty"`
+}
+
+// BreachService implements Kenya DPA 2019 Section 43 breach tracking, 48-hour
+// processor notification and 72-hour ODPC notification SLAs, and notice generation.
+type BreachService struct {
+	store store.Store
+	audit *audit.Logger
+}
+
+// NewBreachService creates a BreachService backed by st and aud.
+func NewBreachService(st store.Store, aud *audit.Logger) *BreachService {
+	return &BreachService{store: st, audit: aud}
+}
+
+// Report records a newly discovered breach and computes statutory 48h & 72h deadlines.
+func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*store.BreachIncident, error) {
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, fmt.Errorf("breach title is required")
+	}
+	if req.ReportedByRole == "" {
+		req.ReportedByRole = "controller"
+	}
+	if req.RiskLevel == "" {
+		if req.SensitiveData {
+			req.RiskLevel = "high"
+		} else {
+			req.RiskLevel = "medium"
+		}
+	}
+	disc := time.Now().UTC()
+	if req.DiscoveredAt != nil && !req.DiscoveredAt.IsZero() {
+		disc = req.DiscoveredAt.UTC()
+	}
+
+	inc := &store.BreachIncident{
+		ID:                 crypto.RandomID("brch"),
+		TenantID:           req.TenantID,
+		ReportedByRole:     req.ReportedByRole,
+		Title:              req.Title,
+		Description:        req.Description,
+		DataCategories:     req.DataCategories,
+		SensitiveData:      req.SensitiveData,
+		AffectedCount:      req.AffectedCount,
+		RiskLevel:          req.RiskLevel,
+		DiscoveredAt:       disc,
+		ProcessorNotifyBy:  disc.Add(48 * time.Hour),
+		ODPCNotifyBy:       disc.Add(72 * time.Hour),
+		MitigationMeasures: req.MitigationMeasures,
+		Status:             "open",
+	}
+	if err := s.store.SaveBreach(ctx, inc); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: req.TenantID, ActorID: req.ActorID, Action: "odpc.breach.reported",
+			ResourceType: "breach", ResourceID: inc.ID,
+			Details: map[string]any{"risk_level": inc.RiskLevel, "affected_count": inc.AffectedCount, "odpc_notify_by": inc.ODPCNotifyBy},
+		})
+	}
+	return inc, nil
+}
+
+// NotifyODPC records that the statutory breach notification was submitted to the ODPC.
+func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
+	inc, err := s.store.GetBreach(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	inc.ODPCNotifiedAt = &now
+	inc.Status = "odpc_notified"
+	if err := s.store.SaveBreach(ctx, inc); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		within72h := !now.After(inc.ODPCNotifyBy)
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: tenantID, ActorID: actorID, Action: "odpc.breach.odpc_notified",
+			ResourceType: "breach", ResourceID: inc.ID,
+			Details: map[string]any{"within_72h_sla": within72h},
+		})
+	}
+	return inc, nil
+}
+
+// NotifySubjects records that affected data subjects were notified without undue delay (DPA §43(1)(b)).
+func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
+	inc, err := s.store.GetBreach(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	inc.SubjectsNotifiedAt = &now
+	if err := s.store.SaveBreach(ctx, inc); err != nil {
+		return nil, err
+	}
+	if s.audit != nil {
+		_, _ = s.audit.Record(ctx, audit.Event{
+			TenantID: tenantID, ActorID: actorID, Action: "odpc.breach.subjects_notified",
+			ResourceType: "breach", ResourceID: inc.ID,
+		})
+	}
+	return inc, nil
+}
+
+// GenerateODPCNotice builds a structured statutory breach notification report per Kenya DPA §43.
+func (s *BreachService) GenerateODPCNotice(ctx context.Context, tenantID, id string) (map[string]any, error) {
+	inc, err := s.store.GetBreach(ctx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	refTime := now
+	if inc.ODPCNotifiedAt != nil {
+		refTime = *inc.ODPCNotifiedAt
+	}
+	return map[string]any{
+		"authority":                     "Office of the Data Protection Commissioner (ODPC) — Kenya",
+		"statutory_basis":               "Data Protection Act, 2019 — Section 43",
+		"incident_id":                   inc.ID,
+		"tenant_id":                     inc.TenantID,
+		"title":                         inc.Title,
+		"nature_of_breach":              inc.Description,
+		"categories_of_data":            inc.DataCategories,
+		"sensitive_personal_data":       inc.SensitiveData,
+		"approximate_affected_subjects": inc.AffectedCount,
+		"risk_level":                    inc.RiskLevel,
+		"discovered_at":                 inc.DiscoveredAt,
+		"odpc_72h_deadline":             inc.ODPCNotifyBy,
+		"odpc_notified_at":              inc.ODPCNotifiedAt,
+		"within_72h_sla":                !refTime.After(inc.ODPCNotifyBy),
+		"high_risk_subject_notice_req":  inc.RiskLevel == "high" || inc.RiskLevel == "critical",
+		"subjects_notified_at":          inc.SubjectsNotifiedAt,
+		"mitigation_measures":           inc.MitigationMeasures,
+	}, nil
+}
+
+// List returns breach incidents matching f.
+func (s *BreachService) List(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
+	return s.store.ListBreaches(ctx, f)
+}

@@ -1,0 +1,11 @@
+# Kenya DPA 2019 & ODPC Regulatory Alignment
+
+| Statutory Provision | Requirement | Implementation in `kenya-compliance-vault` |
+|---|---|---|
+| **DPA §§2, 32** (Consent) | Free, specific, informed, unambiguous consent; controller bears burden of proof; right to withdraw anytime | `odpc.ConsentService.Grant` requires `subject_id`, `purpose`, `policy_version`, records IP/UA/method/signature; `Withdraw` revokes immediately; `HasValidConsent` checks active & unexpired state. |
+| **DPA §33** (Children's Data) | Parent or legal guardian consent required for minors | `IsMinor: true` without `guardian_id`, `guardian_name`, and `guardian_relation` is rejected with `odpc.ErrGuardianConsentRequired`. |
+| **DPA §§26–36 & Regs 2021** (Data Subject Rights) | Access, rectification, erasure, objection, restriction, and machine-readable portability within statutory SLAs | `odpc.DSARService` enforces 7-day (`access`/`objection`) and 14-day (`rectification`/`erasure`/`restriction`/`portability`) deadlines, tracks overdue items, and generates JSON exports via `BuildPortabilityExport`. |
+| **DPA §43** (Breach Notification) | Processor notifies controller within 48h; controller notifies ODPC within 72h; high-risk data subjects notified without undue delay | `odpc.BreachService.Report` computes `processor_notify_by` (+48h) and `odpc_notify_by` (+72h); `GenerateODPCNotice` produces a structured ODPC §43 report tracking SLA compliance. |
+| **DPA §§48–49** (Cross-Border Transfers) | Restricted outside Kenya without adequacy, safeguards (SCC/BCR) + DPIA for sensitive data, or explicit consent | `odpc.TransferService.EvaluateAndRecord` validates lawful mechanism and active `consent_id` / `dpia_id`, returning `odpc.ErrCrossBorderTransferBlocked` when non-compliant. |
+| **DPA §25 & Reg. 35** (Storage Limitation) | Retain only as long as necessary; enforce retention schedules and secure disposal | `odpc.RetentionService` tracks `RetainUntil`, enforces `PlaceLegalHold` (`ErrLegalHoldActive`), lists due documents, and deletes encrypted blobs via `DisposeDocument`. |
+| **DPA §41** (Security Safeguards) | Encryption, data minimization, and tamper-evident auditability | AES-256-GCM blob encryption, recursive PII redaction, and SHA-256 hash-chained `audit.Logger`. |
