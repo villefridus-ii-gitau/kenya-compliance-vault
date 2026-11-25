@@ -32,11 +32,24 @@ var (
 )
 
 // RedactString scrubs Kenyan phone numbers, emails, KRA PINs, and 8-digit national IDs from free text.
+//
+// Cheap character checks skip regular-expression work on strings that cannot
+// possibly match a pattern; this matters because every audit event and API
+// payload is passed through here.
 func RedactString(s string) string {
-	out := emailPattern.ReplaceAllString(s, "[REDACTED_EMAIL]")
-	out = kenyaPhonePattern.ReplaceAllString(out, "[REDACTED_PHONE]")
-	out = kraPINPattern.ReplaceAllString(out, "[REDACTED_KRA_PIN]")
-	out = nationalIDPattern.ReplaceAllString(out, "[REDACTED_ID]")
+	out := s
+	if strings.Contains(out, "@") {
+		out = emailPattern.ReplaceAllString(out, "[REDACTED_EMAIL]")
+	}
+	if strings.ContainsAny(out, "02") {
+		out = kenyaPhonePattern.ReplaceAllString(out, "[REDACTED_PHONE]")
+	}
+	if strings.ContainsAny(out, "AP") {
+		out = kraPINPattern.ReplaceAllString(out, "[REDACTED_KRA_PIN]")
+	}
+	if strings.ContainsAny(out, "0123456789") {
+		out = nationalIDPattern.ReplaceAllString(out, "[REDACTED_ID]")
+	}
 	return out
 }
 

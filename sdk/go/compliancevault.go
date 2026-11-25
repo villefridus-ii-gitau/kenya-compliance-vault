@@ -8,6 +8,7 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/routes"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
 	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
@@ -50,5 +51,9 @@ var (
 	ErrLegalHoldActive            = odpc.ErrLegalHoldActive
 	ErrKICAExcludedDocument       = esign.ErrKICAExcludedDocument
 	ErrOutOfOrderSigner           = esign.ErrOutOfOrderSigner
+	ErrInvalidWebhookSignature    = esign.ErrInvalidWebhookSignature
+	ErrWebhookNotConfigured       = esign.ErrWebhookNotConfigured
+	ErrBlobNotFound               = storage.ErrBlobNotFound
+	ErrBlobTampered               = storage.ErrBlobTampered
 	ErrNotFound                   = store.ErrNotFound
 )

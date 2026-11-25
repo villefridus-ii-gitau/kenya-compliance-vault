@@ -29,6 +29,45 @@ type MountOptions struct {
 	Prefix string // Optional URL prefix such as "/api/compliance"
 }
 
+// MaxRequestBodyBytes caps every API request body (JSON, multipart and
+// webhooks) to protect the process from memory exhaustion via oversized input.
+const MaxRequestBodyBytes int64 = 32 << 20 // 32 MiB
+
+func isTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	if isTooLarge(err) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
+// decodeJSON decodes a size-limited JSON body and writes a 400/413 response on failure.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		writeDecodeError(w, err)
+		return false
+	}
+	return true
+}
+
+// decodeJSONLenient is for handlers that historically ignored malformed bodies;
+// oversized bodies are still rejected with 413.
+func decodeJSONLenient(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		if isTooLarge(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		return true
+	}
+	return true
+}
+
 // Server exposes all Kenya Compliance Vault endpoints over HTTP.
 type Server struct {
 	Vault *vault.ComplianceVault
@@ -61,7 +100,11 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 }
 
 // ServeHTTP dispatches HTTP requests to the registered compliance endpoints.
+// All request bodies are size-limited before any handler reads them.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -154,7 +197,7 @@ func (s *Server) handleDocuments(w http.ResponseWriter, r *http.Request) {
 		var req vault.UploadDocumentRequest
 		if strings.HasPrefix(ct, "multipart/form-data") {
 			if err := r.ParseMultipartForm(16 << 20); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+				writeDecodeError(w, err)
 				return
 			}
 			f, hdr, err := r.FormFile("file")
@@ -180,8 +223,7 @@ func (s *Server) handleDocuments(w http.ResponseWriter, r *http.Request) {
 				DataBase64 string `json:"data_base64"`
 				Content    string `json:"content"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+			if !decodeJSON(w, r, &body) {
 				return
 			}
 			req = body.UploadDocumentRequest
@@ -244,7 +286,9 @@ func (s *Server) handleDocumentItem(w http.ResponseWriter, r *http.Request) {
 			Reason   string `json:"reason"`
 			ActorID  string `json:"actor_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !decodeJSONLenient(w, r, &body) {
+			return
+		}
 		if body.TenantID != "" {
 			tenantID = body.TenantID
 		}
@@ -288,8 +332,7 @@ func (s *Server) handleEnvelopes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"envelopes": list})
 	case http.MethodPost:
 		var req esign.CreateEnvelopeRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		env, err := s.Vault.ESign.CreateEnvelope(r.Context(), req)
@@ -338,7 +381,9 @@ func (s *Server) handleEnvelopeItem(w http.ResponseWriter, r *http.Request) {
 				TenantID string `json:"tenant_id"`
 				ActorID  string `json:"actor_id"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			if !decodeJSONLenient(w, r, &body) {
+				return
+			}
 			if body.TenantID != "" {
 				tenantID = body.TenantID
 			}
@@ -356,8 +401,7 @@ func (s *Server) handleEnvelopeItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var req esign.SignRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+			if !decodeJSON(w, r, &req) {
 				return
 			}
 			req.EnvelopeID = id
@@ -387,8 +431,7 @@ func (s *Server) handleEnvelopeItem(w http.ResponseWriter, r *http.Request) {
 				Token    string `json:"token"`
 				Reason   string `json:"reason"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
+			if !decodeJSON(w, r, &body) {
 				return
 			}
 			env, err := s.Vault.ESign.Decline(r.Context(), body.TenantID, id, body.SignerID, body.Token, body.Reason)
@@ -428,7 +471,7 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	sig := r.Header.Get("X-SignuDoc-Signature")
@@ -438,8 +481,11 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 	env, err := s.Vault.SignuDoc.VerifyAndIngestWebhook(r.Context(), sig, body)
 	if err != nil {
 		status := http.StatusUnprocessableEntity
-		if errors.Is(err, esign.ErrInvalidWebhookSignature) {
+		switch {
+		case errors.Is(err, esign.ErrInvalidWebhookSignature):
 			status = http.StatusUnauthorized
+		case errors.Is(err, esign.ErrWebhookNotConfigured):
+			status = http.StatusServiceUnavailable
 		}
 		writeError(w, status, err.Error())
 		return
@@ -463,8 +509,7 @@ func (s *Server) handleConsents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"consents": list})
 	case http.MethodPost:
 		var req odpc.GrantConsentRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		rec, err := s.Vault.Consent.Grant(r.Context(), req)
@@ -496,7 +541,9 @@ func (s *Server) handleConsentItem(w http.ResponseWriter, r *http.Request) {
 			TenantID string `json:"tenant_id"`
 			ActorID  string `json:"actor_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !decodeJSONLenient(w, r, &body) {
+			return
+		}
 		rec, err := s.Vault.Consent.Withdraw(r.Context(), body.TenantID, parts[0], body.ActorID)
 		if err != nil {
 			writeError(w, http.StatusNotFound, err.Error())
@@ -523,8 +570,7 @@ func (s *Server) handleDSARs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"dsars": list})
 	case http.MethodPost:
 		var req odpc.SubmitDSARRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		rec, err := s.Vault.DSAR.Submit(r.Context(), req)
@@ -558,7 +604,9 @@ func (s *Server) handleDSARItem(w http.ResponseWriter, r *http.Request) {
 			ExportPayload map[string]any `json:"export_payload"`
 			ActorID       string         `json:"actor_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !decodeJSONLenient(w, r, &body) {
+			return
+		}
 		rec, err := s.Vault.DSAR.Complete(r.Context(), body.TenantID, parts[0], body.Summary, body.ExportPayload, body.ActorID)
 		if err != nil {
 			writeError(w, http.StatusNotFound, err.Error())
@@ -584,8 +632,7 @@ func (s *Server) handleBreaches(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"breaches": list})
 	case http.MethodPost:
 		var req odpc.ReportBreachRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		inc, err := s.Vault.Breach.Report(r.Context(), req)
@@ -614,7 +661,9 @@ func (s *Server) handleBreachItem(w http.ResponseWriter, r *http.Request) {
 			TenantID string `json:"tenant_id"`
 			ActorID  string `json:"actor_id"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !decodeJSONLenient(w, r, &body) {
+			return
+		}
 		if body.TenantID != "" {
 			tenantID = body.TenantID
 		}
@@ -642,8 +691,7 @@ func (s *Server) handleTransferEvaluate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req odpc.EvaluateTransferRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	tr, err := s.Vault.Transfer.EvaluateAndRecord(r.Context(), req)
@@ -678,8 +726,7 @@ func (s *Server) handleRetentionPolicies(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"policies": list})
 	case http.MethodPost:
 		var pol store.RetentionPolicy
-		if err := json.NewDecoder(r.Body).Decode(&pol); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &pol) {
 			return
 		}
 		created, err := s.Vault.Retention.RegisterPolicy(r.Context(), &pol)
@@ -713,8 +760,7 @@ func (s *Server) handleLicenses(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"licenses": list})
 	case http.MethodPost:
 		var lic store.ComplianceLicense
-		if err := json.NewDecoder(r.Body).Decode(&lic); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		if !decodeJSON(w, r, &lic) {
 			return
 		}
 		created, err := s.Vault.Retention.RegisterLicense(r.Context(), &lic)
@@ -765,8 +811,7 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		Payload map[string]any `json:"payload"`
 		Text    string         `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !decodeJSON(w, r, &body) {
 		return
 	}
 	resp := map[string]any{}
@@ -787,7 +832,9 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TenantID string `json:"tenant_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if !decodeJSONLenient(w, r, &body) {
+		return
+	}
 	runner := verify.NewRunner(verify.Options{
 		Handler:  s,
 		Vault:    s.Vault,
@@ -830,9 +877,7 @@ func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(payload)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

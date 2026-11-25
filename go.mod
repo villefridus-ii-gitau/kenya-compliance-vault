@@ -1,6 +1,6 @@
 module github.com/kenya-compliance-vault/kenya-compliance-vault
 
-go 1.27.3
+go 1.26.0
 
 require (
 	github.com/go-sql-driver/mysql v1.10.2

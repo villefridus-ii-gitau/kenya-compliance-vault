@@ -41,8 +41,10 @@ type ChainVerification struct {
 }
 
 // Logger appends hash-chained, PII-redacted AuditEntry records to a store.Store.
+// Chains are serialized per tenant: tenants can be written concurrently while
+// entries within one tenant keep a strict, race-free hash-chain order.
 type Logger struct {
-	mu    sync.Mutex
+	locks sync.Map // tenantID -> *sync.Mutex
 	store store.Store
 }
 
@@ -51,11 +53,17 @@ func NewLogger(st store.Store) *Logger {
 	return &Logger{store: st}
 }
 
+func (l *Logger) tenantLock(tenantID string) *sync.Mutex {
+	lock, _ := l.locks.LoadOrStore(tenantID, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
 // Record scrubs PII from ev.Details, chains to the previous entry hash for the
 // tenant, and persists the resulting AuditEntry.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	lock := l.tenantLock(ev.TenantID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	if ev.Outcome == "" {
 		ev.Outcome = "success"

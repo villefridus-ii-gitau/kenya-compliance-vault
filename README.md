@@ -34,6 +34,29 @@ A modular, database-agnostic **Compliance Vault, ODPC Data Protection Engine, an
 
 ---
 
+## Import as a Go package (no sub-packages required)
+
+The module root is itself an importable package. Importing it registers the
+PostgreSQL, MySQL and SQLite drivers, so you can call functions directly:
+
+```go
+import cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+
+v, err := cv.NewMemoryVault()                 // zero setup; use OpenVault/OpenSharedVault in production
+doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
+    TenantID: "gck", FileName: "care.pdf", Data: pdfBytes,
+})
+_, data, err := v.DownloadDocument(ctx, "gck", doc.ID, "admin")
+
+scrubbed := cv.RedactString("Call 0712345678")            // standalone helpers
+ciphertext, err := cv.Encrypt(aesKey, []byte("secret"))   // AES-256-GCM
+ok := cv.VerifyWebhook(secret, body, signature)           // constant-time HMAC
+_, err = cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
+```
+
+Runnable example: `go run ./examples/go/import_package`.
+All sub-packages remain available for fine-grained use.
+
 ## Quick Start
 
 ```bash

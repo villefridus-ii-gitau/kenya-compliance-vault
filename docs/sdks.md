@@ -1,6 +1,25 @@
 # Go, Python & TypeScript SDKs
 
-## Go SDK (`sdk/go`)
+## Go: importable package (recommended)
+
+The module root is a ready-to-import package; no extra imports are needed to
+register database drivers or use crypto/redaction helpers:
+
+```go
+import cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+
+v, err := cv.NewMemoryVault()                       // or cv.OpenVault("sqlite", "./vault.db")
+defer v.Close()
+doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
+    TenantID: "gck", FileName: "care.pdf", Data: pdfBytes,
+})
+scrubbed := cv.RedactString("Call 0712345678")
+ciphertext, err := cv.Encrypt(key, []byte("patient data"))
+```
+
+Run `go run ./examples/go/import_package` for a complete program.
+
+## Go SDK (`sdk/go`, lower-level facade)
 
 ```go
 v, err := sdk.NewVault(sdk.Config{

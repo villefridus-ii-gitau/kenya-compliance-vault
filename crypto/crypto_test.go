@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,21 @@ func TestAESGCMRoundTripAndTamperRejection(t *testing.T) {
 	// Invalid key length
 	if _, err := EncryptAESGCM([]byte("short"), plain); err != ErrInvalidKeySize {
 		t.Fatalf("expected ErrInvalidKeySize, got %v", err)
+	}
+}
+
+func TestRandomIDAndHashEqual(t *testing.T) {
+	ids := make(map[string]bool)
+	for i := 0; i < 100; i++ {
+		id := RandomID("doc")
+		if !strings.HasPrefix(id, "doc_") || ids[id] {
+			t.Fatalf("RandomID produced invalid or duplicate id %q", id)
+		}
+		ids[id] = true
+	}
+	expected := SHA256Hex([]byte("token"))
+	if !HashEqual(expected, expected) || HashEqual(expected, SHA256Hex([]byte("other"))) {
+		t.Fatal("HashEqual must compare digests correctly")
 	}
 }
 

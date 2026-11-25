@@ -98,15 +98,27 @@ func RandomToken(nBytes int) (string, error) {
 }
 
 // RandomID generates a prefixed unique identifier such as "env_a1b2c3d4...".
+//
+// A failure of crypto/rand is unrecoverable for a compliance system: the old
+// behaviour of returning "<prefix>_fallback" could silently create colliding,
+// predictable document and envelope identifiers, so it now panics instead.
+// Callers that need to handle entropy failures gracefully should use
+// RandomToken directly.
 func RandomID(prefix string) string {
 	tok, err := RandomToken(12)
 	if err != nil {
-		return prefix + "_fallback"
+		panic("crypto/rand unavailable while generating identifier: " + err.Error())
 	}
 	if prefix == "" {
 		return tok
 	}
 	return prefix + "_" + tok
+}
+
+// HashEqual compares two hex-encoded digests (for example a signing token hash)
+// in constant time, avoiding timing leaks in token checks.
+func HashEqual(a, b string) bool {
+	return hmac.Equal([]byte(a), []byte(b))
 }
 
 // GenerateSigningKeyPair creates a fresh Ed25519 key pair for KICA Section 83P sealing.

@@ -18,8 +18,17 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
 )
 
-// ErrInvalidWebhookSignature is returned when a SignuDoc webhook fails HMAC-SHA256 verification.
-var ErrInvalidWebhookSignature = errors.New("invalid SignuDoc webhook HMAC-SHA256 signature")
+var (
+	// ErrInvalidWebhookSignature is returned when a SignuDoc webhook fails HMAC-SHA256 verification.
+	ErrInvalidWebhookSignature = errors.New("invalid SignuDoc webhook HMAC-SHA256 signature")
+	// ErrWebhookNotConfigured is returned when a webhook arrives without a configured
+	// signing secret. Accepting it would let any caller forge envelope state changes.
+	ErrWebhookNotConfigured = errors.New("SignuDoc webhook secret is not configured; webhooks are disabled")
+)
+
+// maxSignuDocResponseBytes bounds responses from an external SignuDoc instance
+// so a misbehaving or compromised peer cannot exhaust vault memory.
+const maxSignuDocResponseBytes = 1 << 20
 
 // SignuDocConfig configures integration with a self-hosted NYLLON-SOFTWARE/SignuDoc instance.
 type SignuDocConfig struct {
@@ -115,7 +124,13 @@ func (c *SignuDocClient) SendToSignuDoc(
 		return nil, fmt.Errorf("calling SignuDoc API: %w", err)
 	}
 	defer resp.Body.Close()
-	respRaw, _ := io.ReadAll(resp.Body)
+	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, maxSignuDocResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading SignuDoc API response: %w", err)
+	}
+	if len(respRaw) > maxSignuDocResponseBytes {
+		return nil, fmt.Errorf("SignuDoc API response exceeds %d bytes", maxSignuDocResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("SignuDoc API HTTP %d: %s", resp.StatusCode, string(respRaw))
 	}
@@ -162,7 +177,11 @@ func (c *SignuDocClient) SendToSignuDoc(
 // VerifyAndIngestWebhook validates the HMAC-SHA256 signature of a SignuDoc webhook,
 // updates the corresponding local Envelope status, and appends a hash-chained audit entry.
 func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHeader string, body []byte) (*store.Envelope, error) {
-	if c.cfg.WebhookSecret != "" && !crypto.VerifyWebhookHMAC(c.cfg.WebhookSecret, body, signatureHeader) {
+	// Fail closed: an unsigned webhook must never be able to mutate envelope state.
+	if c.cfg.WebhookSecret == "" {
+		return nil, ErrWebhookNotConfigured
+	}
+	if !crypto.VerifyWebhookHMAC(c.cfg.WebhookSecret, body, signatureHeader) {
 		return nil, ErrInvalidWebhookSignature
 	}
 	var ev SignuDocWebhookEvent

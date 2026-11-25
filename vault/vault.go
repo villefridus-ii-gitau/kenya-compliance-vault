@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -51,6 +52,9 @@ type Config struct {
 	SigningPubKey  ed25519.PublicKey
 	SigningPrivKey ed25519.PrivateKey
 
+	// SignuDoc configures the external adapter. When nil, native KICA e-signing
+	// still works, but incoming SignuDoc webhooks are rejected because no HMAC
+	// secret is configured (they must never be accepted unsigned).
 	SignuDoc *esign.SignuDocConfig
 }
 
@@ -82,10 +86,16 @@ type ComplianceVault struct {
 	Readiness *odpc.ReadinessService
 	ESign     *esign.Engine
 	SignuDoc  *esign.SignuDocClient
+
+	ownsBlobs bool // true when New created the BlobStore (and should close it)
 }
 
 // New initializes a ComplianceVault from cfg, migrating schemas if AutoMigrate is true.
 func New(cfg Config) (*ComplianceVault, error) {
+	if len(cfg.EncryptionKey) != 0 && len(cfg.EncryptionKey) != 32 {
+		return nil, fmt.Errorf("%w: got %d bytes", crypto.ErrInvalidKeySize, len(cfg.EncryptionKey))
+	}
+
 	st := cfg.Store
 	if st == nil {
 		switch {
@@ -149,25 +159,30 @@ func New(cfg Config) (*ComplianceVault, error) {
 		var err error
 		aesKey, err = crypto.GenerateAESKey()
 		if err != nil {
+			_ = st.Close()
 			return nil, err
 		}
 	}
 
 	blobs := cfg.BlobStore
+	ownsBlobs := false
 	if blobs == nil {
 		if cfg.BlobDir != "" {
 			lb, err := local.NewBlobStore(cfg.BlobDir, aesKey)
 			if err != nil {
+				_ = st.Close()
 				return nil, err
 			}
 			blobs = lb
 		} else {
 			mb, err := memory.NewBlobStore(aesKey)
 			if err != nil {
+				_ = st.Close()
 				return nil, err
 			}
 			blobs = mb
 		}
+		ownsBlobs = true
 	}
 
 	aud := audit.NewLogger(st)
@@ -180,6 +195,12 @@ func New(cfg Config) (*ComplianceVault, error) {
 
 	esignEng, err := esign.NewEngine(st, blobs, aud, cfg.SigningKeyID, cfg.SigningPubKey, cfg.SigningPrivKey)
 	if err != nil {
+		_ = st.Close()
+		if ownsBlobs {
+			if c, ok := blobs.(interface{ Close() error }); ok {
+				_ = c.Close()
+			}
+		}
 		return nil, err
 	}
 
@@ -202,15 +223,29 @@ func New(cfg Config) (*ComplianceVault, error) {
 		Readiness: readySvc,
 		ESign:     esignEng,
 		SignuDoc:  sdClient,
+
+		ownsBlobs: ownsBlobs,
 	}, nil
 }
 
-// Close releases underlying store connections (safe in shared DB mode).
+// Close releases resources owned by the vault: the store connection and, when
+// the vault created it, the blob store's directory handle. It is safe in shared
+// DB mode (a caller-supplied *sql.DB or BlobStore is never closed here).
 func (v *ComplianceVault) Close() error {
-	if v.Store != nil {
-		return v.Store.Close()
+	var errs []error
+	if v.ownsBlobs && v.Blobs != nil {
+		if c, ok := v.Blobs.(interface{ Close() error }); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
-	return nil
+	if v.Store != nil {
+		if err := v.Store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // UploadDocument encrypts req.Data at rest, computes SHA-256, applies retention

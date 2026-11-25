@@ -288,7 +288,7 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		return nil, fmt.Errorf("signer %q not found in envelope %q", req.SignerID, env.ID)
 	}
 	signer := &env.Signers[idx]
-	if signer.TokenHash == "" || crypto.SHA256Hex([]byte(req.Token)) != signer.TokenHash {
+	if signer.TokenHash == "" || !crypto.HashEqual(crypto.SHA256Hex([]byte(req.Token)), signer.TokenHash) {
 		return nil, ErrInvalidSigningToken
 	}
 	if signer.Status == store.SignerSigned {
@@ -396,7 +396,7 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 	if idx == -1 {
 		return nil, fmt.Errorf("signer %q not found", signerID)
 	}
-	if crypto.SHA256Hex([]byte(token)) != env.Signers[idx].TokenHash {
+	if !crypto.HashEqual(crypto.SHA256Hex([]byte(token)), env.Signers[idx].TokenHash) {
 		return nil, ErrInvalidSigningToken
 	}
 	now := time.Now().UTC()
