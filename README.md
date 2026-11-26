@@ -1,97 +1,176 @@
-# kenya-compliance-vault — Kenya DPA 2019 / ODPC & SignuDoc E-Sign Vault
+# Kenya Compliance Vault
 
-A modular, database-agnostic **Compliance Vault, ODPC Data Protection Engine, and Self-Hosted SignuDoc-Style E-Signature SDK** aligned with:
+A Go library and HTTP service for **Kenya DPA 2019 / ODPC compliance** and
+**KICA §§83B/83P electronic signatures**. It encrypts documents, records consent,
+handles data-subject requests, tracks breaches and transfers, manages retention,
+and writes a tamper-evident audit log. It also includes a self-hosted
+SignuDoc-style signing workflow and an optional adapter for a separate SignuDoc
+server.
 
-- **Kenya Data Protection Act, 2019 (DPA 2019)** & **Data Protection (General) Regulations, 2021**
-- **Office of the Data Protection Commissioner (ODPC)** enforcement & reporting rules
-- **Kenya Information and Communications Act (KICA) §§83B & 83P** (advanced electronic signatures & statutory exclusions)
-- **SignuDoc (`NYLLON-SOFTWARE/SignuDoc`)** open-source agreement workflow & signed webhook interoperability
-
----
-
-## Core Capabilities
-
-| Capability | Statutory / Standard Alignment | Package |
-|---|---|---|
-| **Consent Capture & Withdrawal** (adult + minor guardian consent) | DPA §§2, 32, 33 | [`odpc/consent.go`](odpc/consent.go) |
-| **Data Subject Access Requests (DSAR) & Portability** (7d/14d SLAs) | DPA §§26–36, Regs 2021 | [`odpc/dsar.go`](odpc/dsar.go) |
-| **Breach Notification & ODPC Report** (48h processor / 72h ODPC SLAs) | DPA §43 | [`odpc/breach.go`](odpc/breach.go) |
-| **Cross-Border Transfer Guard** (adequacy, SCC/BCR + DPIA, explicit consent) | DPA §§48–49 | [`odpc/transfer.go`](odpc/transfer.go) |
-| **Retention, Legal Holds, Disposal & Licence Expiry Alerts** | DPA §25, Reg. 35 | [`odpc/retention.go`](odpc/retention.go) |
-| **Self-Hosted E-Signatures + `NYLLON-SOFTWARE/SignuDoc` Adapter** (up to 10 sequential/parallel signers, Ed25519 + SHA-256 seal, §83B exclusions) | KICA §§83B, 83P | [`esign/`](esign/engine.go) |
-| **AES-256-GCM Encrypted Document Blob Vault** (tamper-verified SHA-256 sidecars) | DPA §41 | [`storage/`](storage/blob.go) |
-| **Immutable Hash-Chained Audit Log & Kenya PII/PHI Redactor** | DPA §§25, 41 | [`audit/`](audit/audit.go), [`redaction/`](redaction/redaction.go) |
-| **Shared, Separate, Split-DB & NoSQL Persistence** | Data Sovereignty & Isolation | [`store/`](store/store.go) |
+> This documentation assumes you know nothing about the project. Start with
+> [Getting started](docs/getting-started.md), then use the other guides as a
+> reference.
 
 ---
 
-## Flexible Database Topologies (Your Choice of DB)
+## What this is — and what it is not
 
-1. **Same Database as Your Main App (`store/sql.NewFromStdDB`)**: Pass your existing PostgreSQL, MySQL, or SQLite `*sql.DB`. Compliance tables use a configurable `TablePrefix` (default `kcv_`, or a dedicated PostgreSQL `SchemaName: "compliance"`) so they coexist safely alongside `patients`, `caregivers`, or `orders` without collisions.
-2. **Separate Compliance Database (`store/sql.Open`)**: Isolate all compliance records in a dedicated compliance PostgreSQL/MySQL/SQLite instance.
-3. **Hybrid Split Database (`store.SplitStore`)**: Keep operational records in your app DB while isolating immutable `audit_log` rows into a dedicated WORM/compliance database.
-4. **NoSQL / In-Memory (`store/nosql`)**: Plug in MongoDB, Redis JSON, or DynamoDB via `nosql.CollectionStore`, or use `nosql.NewMemoryStore()` for zero-setup testing.
+| It **is** | It **is not** |
+|---|---|
+| An importable Go package, a CLI, and an HTTP/JSON API | A replacement for your whole application |
+| A self-hosted e-signature engine (envelopes, links, tokens, seals) | A SignuDoc server, and it does not start one |
+| An optional **client** for a separately deployed SignuDoc instance | An email/SMS sender or a recipient-facing signing website |
+| An encrypted blob store with SHA-256 sidecars | A key-management service (you supply/protect the AES key) |
+| An ODPC readiness/verification engine | Legal advice or a guarantee of regulatory compliance |
+
+You can use **native signing with no SignuDoc at all**. See
+[Link-based signing, step by step](docs/esign-signudoc.md#link-based-signing-step-by-step).
 
 ---
 
-## Import as a Go package (no sub-packages required)
-
-The module root is itself an importable package. Importing it registers the
-PostgreSQL, MySQL and SQLite drivers, so you can call functions directly:
+## 60-second quick start (Go, zero setup)
 
 ```go
-import cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+package main
 
-v, err := cv.NewMemoryVault()                 // zero setup; use OpenVault/OpenSharedVault in production
-doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
-    TenantID: "gck", FileName: "care.pdf", Data: pdfBytes,
-})
-_, data, err := v.DownloadDocument(ctx, "gck", doc.ID, "admin")
+import (
+    "context"
+    "fmt"
 
-scrubbed := cv.RedactString("Call 0712345678")            // standalone helpers
-ciphertext, err := cv.Encrypt(aesKey, []byte("secret"))   // AES-256-GCM
-ok := cv.VerifyWebhook(secret, body, signature)           // constant-time HMAC
-_, err = cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
+    cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+)
+
+func main() {
+    ctx := context.Background()
+
+    // In-memory vault. Nothing to configure; ideal for trying things out.
+    v, err := cv.NewMemoryVault()
+    if err != nil { panic(err) }
+    defer v.Close()
+
+    // Store an encrypted document. Classification defaults to "personal".
+    doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
+        TenantID: "gck", FileName: "care-agreement.pdf",
+        Data: []byte("%PDF-1.4 ... agreement ... %%EOF"),
+    })
+    if err != nil { panic(err) }
+
+    // Read it back and verify its SHA-256 sidecar.
+    _, data, err := v.DownloadDocument(ctx, "gck", doc.ID, "admin")
+    if err != nil { panic(err) }
+
+    // Scrub Kenyan PII from text and JSON.
+    fmt.Println(cv.RedactString("Call 0712345678 or jane@example.co.ke"))
+
+    // Check that the hash-chained audit trail is intact.
+    chain, err := cv.VerifyAuditChain(ctx, v, "gck")
+    if err != nil { panic(err) }
+    fmt.Println("audit valid:", chain.Valid, "entries:", chain.EntryCount, "bytes:", len(data))
+}
 ```
 
-Runnable example: `go run ./examples/go/import_package`.
-All sub-packages remain available for fine-grained use.
-
-## Quick Start
-
-```bash
-# Run all tests with race detection
-go vet ./...
-go test -race -cover ./...
-
-# Build CLI
-go build -o bin/kenya-compliance-vault ./cli
-
-# Migrate compliance tables into a SQLite or PostgreSQL database
-./bin/kenya-compliance-vault migrate --db-dialect sqlite --db-dsn ./vault.db --table-prefix kcv_
-
-# Run end-to-end compliance & API verification against SQLite
-./bin/kenya-compliance-vault verify --db-dialect sqlite --db-dsn ./vault.db --tenant gck
-
-# Start REST API & Compliance Studio UI on :8090
-./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
-```
-
-### Runnable Examples
-
-- Shared App DB (`*sql.DB` + `patients` table + `kcv_*` tables): `go run ./examples/go/shared_db_app`
-- Separate Compliance + Split Audit DB (with SQL tamper detection): `go run ./examples/go/separate_compliance_db`
-- Sequential E-Sign + KICA §83B/§83P + SignuDoc API/Webhook: `go run ./examples/go/esign_workflow`
-- Full Kenya DPA 2019 / ODPC Lifecycle: `go run ./examples/go/odpc_full_lifecycle`
-- Python SDK: `cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests -v`
-- TypeScript SDK: `node --test sdk/typescript/index.test.ts`
+Run it with `go run ./examples/go/import_package`, or copy the code above into a
+new module that requires this one.
 
 ---
 
-## Documentation
+## The link-based signing flow in five steps
 
-- [Architecture & Database Topologies](docs/architecture.md)
-- [Kenya DPA 2019 / ODPC Statutory Alignment](docs/odpc-kenya-dpa.md)
-- [E-Signature Engine & SignuDoc Integration](docs/esign-signudoc.md)
-- [CLI & HTTP REST API Reference](docs/api-and-cli.md)
-- [Go, Python & TypeScript SDKs](docs/sdks.md)
+1. **Upload** the contract with `UploadDocument`.
+2. **Create an envelope** with `v.ESign.CreateEnvelope(...)` and one or more
+   signers. Leave `verification_method` empty for link-based signing, or set
+   `otp`/`pin`/`biometric` for stronger sole-control evidence.
+3. **Send** it with `v.ESign.SendEnvelope(...)`. The result contains
+   `SignerTokens[signerID]` — a **one-time plaintext token shown only once**.
+4. **Build your own link** containing the envelope ID, signer ID and token, and
+   deliver it to the recipient (your app/email/SMS system). The library does
+   not send messages or host a signing page.
+5. The recipient **submits** a signature to `POST /v1/envelopes/{id}/sign`
+   (or `v.ESign.Sign` in Go). When everyone signs, the library seals the
+   envelope with Ed25519 and you can verify it or download a certificate.
+
+Full payloads, code in all three SDKs, security notes and failure cases:
+[`docs/esign-signudoc.md`](docs/esign-signudoc.md).
+
+---
+
+## Choose a persistence setup
+
+| Mode | When to use | How |
+|---|---|---|
+| In-memory | Tests, demos | `cv.NewMemoryVault()` or `vault.New(vault.Config{AutoMigrate: true})` |
+| Dedicated SQLite | Single-service production | `cv.OpenVault(cv.DialectSQLite, "./vault.db")` |
+| Dedicated PostgreSQL/MySQL | Shared production infrastructure | `cv.OpenVault(cv.DialectPostgres, dsn)` |
+| Shared app database | Add compliance tables next to your app tables | `cv.OpenSharedVault(db, dialect, "kcv_")` or `vault.Config{SharedSQLDB: db}` |
+| Split audit DB | WORM/separate audit storage | `vault.Config{AuditDBDSN: ...}` (uses `store.SplitStore`) |
+| NoSQL/MongoDB-like | Custom document store | `store/nosql.NewStore(driverName, collectionStore)` |
+
+Filesystem blobs: set `BlobDir` (or `--blob-dir`) to keep encrypted blobs on
+disk; otherwise memory is used. All filesystem access is confined to that
+directory, including symlink targets.
+
+See [`docs/architecture.md`](docs/architecture.md) for diagrams, table layout
+and key-management guidance.
+
+---
+
+## HTTP API and CLI
+
+Start the API and embedded Compliance Studio UI:
+
+```bash
+go build -o bin/kenya-compliance-vault ./cli
+./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
+# open http://localhost:8090/ui/
+```
+
+Or mount it inside an existing Go HTTP service:
+
+```go
+mux := http.NewServeMux()
+_, err := cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
+```
+
+There is **no built-in authentication** — put the service behind your own auth
+layer or reverse proxy. All request bodies are capped at 32 MiB. Misspelled
+dialects and enum values are rejected with helpful "did you mean" errors.
+
+Reference: [`docs/api-and-cli.md`](docs/api-and-cli.md).
+
+---
+
+## SDKs
+
+| Language | Package | Guide |
+|---|---|---|
+| Go (recommended) | module root `cv "..."` plus `sdk/go` | [`docs/sdks.md#go`](docs/sdks.md#go) |
+| TypeScript | `sdk/typescript/index.ts` | [`docs/sdks.md#typescript`](docs/sdks.md#typescript) |
+| Python | `sdk/python/kenya_compliance_vault` | [`docs/sdks.md#python`](docs/sdks.md#python) |
+
+All SDKs validate input locally (base URLs, ids, base64, document size, enums,
+KICA exclusions, guardian consent) before making a request.
+
+---
+
+## Documentation index
+
+- [Getting started](docs/getting-started.md) — install, first vault, first API call, common first mistakes.
+- [Concepts and glossary](docs/concepts.md) — every term explained in plain language.
+- [E-signatures & SignuDoc](docs/esign-signudoc.md) — the complete link-signing walkthrough, seals, webhooks.
+- [HTTP API & CLI](docs/api-and-cli.md) — every endpoint, flag, status code and error shape.
+- [SDKs](docs/sdks.md) — Go, TypeScript and Python method-by-method usage.
+- [Architecture & storage](docs/architecture.md) — data flow, encryption, store topologies, audit chain.
+- [Kenya DPA / ODPC workflows](docs/odpc-kenya-dpa.md) — consent, DSAR, breach, transfer, retention, readiness.
+- [Security & production checklist](docs/security.md) — keys, tokens, webhooks, tenant isolation, deployment.
+- [Troubleshooting](docs/troubleshooting.md) — exact error messages, causes and fixes.
+
+---
+
+## Verify the project
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
+(cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests -v)
+```
