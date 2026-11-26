@@ -13,13 +13,13 @@ import (
 
 // SealVerification describes the cryptographic integrity result for a completed Envelope.
 type SealVerification struct {
-	EnvelopeID     string `json:"envelope_id"`
-	Valid          bool   `json:"valid"`
-	DocumentMatch  bool   `json:"document_match"`
-	TranscriptMatch bool  `json:"transcript_match"`
-	SignatureValid bool   `json:"signature_valid"`
-	KICACompliant  bool   `json:"kica_compliant"`
-	Reason         string `json:"reason,omitempty"`
+	EnvelopeID      string `json:"envelope_id"`
+	Valid           bool   `json:"valid"`
+	DocumentMatch   bool   `json:"document_match"`
+	TranscriptMatch bool   `json:"transcript_match"`
+	SignatureValid  bool   `json:"signature_valid"`
+	KICACompliant   bool   `json:"kica_compliant"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.CryptographicSeal, error) {
@@ -34,7 +34,10 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 	docSHA := crypto.SHA256Hex(docBytes)
 	transcriptSHA := computeTranscriptHash(env)
 	payload := []byte(docSHA + "|" + transcriptSHA)
-	sig := crypto.SignEd25519(e.privKey, payload)
+	sig, err := crypto.SignEd25519Checked(e.privKey, payload)
+	if err != nil {
+		return nil, err
+	}
 
 	return &store.CryptographicSeal{
 		Algorithm:      "Ed25519-SHA256",

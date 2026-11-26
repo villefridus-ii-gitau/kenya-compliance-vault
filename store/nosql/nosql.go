@@ -82,10 +82,29 @@ type Store struct {
 	colStore   CollectionStore
 }
 
-// NewStore wraps any CollectionStore as a full store.Store.
+// unconfiguredCollection returns a clear error instead of panicking when a
+// caller passes a nil CollectionStore (e.g. an uninitialized driver).
+type unconfiguredCollection struct{}
+
+func (unconfiguredCollection) Upsert(context.Context, string, string, []byte) error {
+	return store.ErrNotConfigured
+}
+func (unconfiguredCollection) Get(context.Context, string, string) ([]byte, error) {
+	return nil, store.ErrNotConfigured
+}
+func (unconfiguredCollection) List(context.Context, string) ([][]byte, error) {
+	return nil, store.ErrNotConfigured
+}
+func (unconfiguredCollection) Close() error { return nil }
+
+// NewStore wraps any CollectionStore as a full store.Store. A nil backend is
+// replaced by a stub that returns store.ErrNotConfigured on use.
 func NewStore(driverName string, cs CollectionStore) *Store {
 	if driverName == "" {
 		driverName = "nosql"
+	}
+	if cs == nil {
+		cs = unconfiguredCollection{}
 	}
 	return &Store{driverName: driverName, colStore: cs}
 }

@@ -70,6 +70,29 @@ func TestImportableFacade(t *testing.T) {
 	}
 }
 
+func TestFacadeRejectsMisspelledProvidersAndBadKeys(t *testing.T) {
+	if got, err := cv.NormalizeDialect("PostgreSQL"); err != nil || got != cv.DialectPostgres {
+		t.Fatalf("NormalizeDialect alias failed: %s %v", got, err)
+	}
+	if got, err := cv.NormalizeDialect("postgress"); err != nil || got != cv.DialectPostgres {
+		t.Fatalf("common misspelling should resolve to postgres: %s %v", got, err)
+	}
+	if _, err := cv.NormalizeDialect("mongo_db"); err == nil {
+		t.Fatal("unsupported dialect must be rejected")
+	}
+	if len(cv.SupportedDialects()) < 5 {
+		t.Fatal("expected all supported dialects to be exported")
+	}
+	if _, err := cv.SignChecked(nil, []byte("x")); err == nil {
+		t.Fatal("invalid signing key must return an error via the facade")
+	}
+	v, err := cv.New(cv.Config{Dialect: "sqllite", DSN: ":memory:", AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("alias dialect rejected by facade: %v", err)
+	}
+	_ = v.Close()
+}
+
 func ExampleNewMemoryVault() {
 	v, err := cv.NewMemoryVault()
 	if err != nil {
@@ -79,6 +102,16 @@ func ExampleNewMemoryVault() {
 	fmt.Println("vault ready:", v.Store != nil)
 	// Output:
 	// vault ready: true
+}
+
+func ExampleNormalizeDialect() {
+	d, err := cv.NormalizeDialect("PostgreSQL")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(d)
+	// Output:
+	// postgres
 }
 
 func ExampleRedactString() {

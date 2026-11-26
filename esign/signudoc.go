@@ -10,13 +10,19 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
+
+// supportedWebhookEvents are the SignuDoc events this adapter knows how to
+// apply. Unknown events are rejected rather than silently acknowledged.
+var supportedWebhookEvents = []string{"envelope.viewed", "signer.signed", "envelope.completed", "envelope.declined"}
 
 var (
 	// ErrInvalidWebhookSignature is returned when a SignuDoc webhook fails HMAC-SHA256 verification.
@@ -83,11 +89,25 @@ func (c *SignuDocClient) SendToSignuDoc(
 	fields []store.SignatureField,
 	createdBy string,
 ) (*store.Envelope, error) {
-	if ExcludedDocumentTypes[strings.ToLower(strings.TrimSpace(documentType))] {
+	if c == nil || c.store == nil {
+		return nil, fmt.Errorf("SignuDoc client has no store configured")
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("document is required to dispatch to SignuDoc")
+	}
+	docType := values.Canonical(documentType)
+	if excluded, ok := excludedDocumentAliases[docType]; ok {
+		docType = excluded
+	}
+	if ExcludedDocumentTypes[docType] {
 		return nil, fmt.Errorf("%w: %q", ErrKICAExcludedDocument, documentType)
 	}
-	if c.cfg.BaseURL == "" {
+	if strings.TrimSpace(c.cfg.BaseURL) == "" {
 		return nil, fmt.Errorf("SignuDoc BaseURL is required")
+	}
+	parsedURL, err := url.Parse(c.cfg.BaseURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || strings.TrimSpace(parsedURL.Host) == "" {
+		return nil, fmt.Errorf("SignuDoc BaseURL %q must be an absolute http:// or https:// URL", c.cfg.BaseURL)
 	}
 
 	var body bytes.Buffer
@@ -177,6 +197,9 @@ func (c *SignuDocClient) SendToSignuDoc(
 // VerifyAndIngestWebhook validates the HMAC-SHA256 signature of a SignuDoc webhook,
 // updates the corresponding local Envelope status, and appends a hash-chained audit entry.
 func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHeader string, body []byte) (*store.Envelope, error) {
+	if c == nil || c.store == nil {
+		return nil, fmt.Errorf("SignuDoc client has no store configured")
+	}
 	// Fail closed: an unsigned webhook must never be able to mutate envelope state.
 	if c.cfg.WebhookSecret == "" {
 		return nil, ErrWebhookNotConfigured
@@ -191,6 +214,11 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 	if ev.EnvelopeID == "" {
 		return nil, fmt.Errorf("webhook missing envelope_id")
 	}
+	event, err := values.OneOf("webhook event", ev.Event, supportedWebhookEvents...)
+	if err != nil {
+		return nil, err
+	}
+	ev.Event = event
 
 	env, err := c.store.GetEnvelopeByExternalID(ctx, ev.EnvelopeID)
 	if err != nil {
@@ -204,13 +232,21 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 			env.Status = store.EnvelopeInProgress
 		}
 	case "signer.signed":
-		env.Status = store.EnvelopeInProgress
+		if strings.TrimSpace(ev.SignerID) == "" {
+			return nil, fmt.Errorf("webhook signer.signed is missing signer_id")
+		}
+		found := false
 		for i := range env.Signers {
 			if env.Signers[i].ID == ev.SignerID {
+				found = true
 				env.Signers[i].Status = store.SignerSigned
 				env.Signers[i].SignedAt = &now
 			}
 		}
+		if !found {
+			return nil, fmt.Errorf("webhook references unknown signer_id %q on envelope %q", ev.SignerID, env.ID)
+		}
+		env.Status = store.EnvelopeInProgress
 	case "envelope.completed":
 		env.Status = store.EnvelopeCompleted
 		env.CompletedAt = &now

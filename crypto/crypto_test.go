@@ -45,6 +45,9 @@ func TestRandomIDAndHashEqual(t *testing.T) {
 		}
 		ids[id] = true
 	}
+	if id := RandomID("../evil"); strings.Contains(id, "/") || strings.Contains(id, "..") {
+		t.Fatalf("untrusted prefix leaked into generated ID: %q", id)
+	}
 	expected := SHA256Hex([]byte("token"))
 	if !HashEqual(expected, expected) || HashEqual(expected, SHA256Hex([]byte("other"))) {
 		t.Fatal("HashEqual must compare digests correctly")

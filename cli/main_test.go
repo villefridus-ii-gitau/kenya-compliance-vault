@@ -9,12 +9,73 @@ import (
 	"testing"
 )
 
-func TestCLIWorkflow(t *testing.T) {
+func buildCLI(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "kenya-compliance-vault")
 	build := exec.Command("go", "build", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cli failed: %v\n%s", err, out)
 	}
+	return bin
+}
+
+// A misspelled database provider must fail loudly: silently falling back to an
+// in-memory store would make operators believe records were persisted.
+func TestCLIMisspelledDialectFailsLoudly(t *testing.T) {
+	bin := buildCLI(t)
+	out, err := exec.Command(bin, "verify", "--db-dialect", "postgress", "--db-dsn", filepath.Join(t.TempDir(), "vault.db")).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected non-zero exit for misspelled dialect, got:\n%s", out)
+	}
+	if !strings.Contains(string(out), "postgres") {
+		t.Fatalf("error should name the supported provider: %s", out)
+	}
+	// A misspelled route category should suggest a valid one instead of failing generically.
+	routesOut, err := exec.Command(bin, "routes", "--category", "esing").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected non-zero exit for misspelled category, got:\n%s", routesOut)
+	}
+	if !strings.Contains(string(routesOut), "esign") {
+		t.Fatalf("error should suggest the closest category: %s", routesOut)
+	}
+	// Accepted aliases should keep working.
+	aliasOut, err := exec.Command(bin, "routes", "--category", "E-Sign").CombinedOutput()
+	if err != nil || !strings.Contains(string(aliasOut), "esign.envelopes.create") {
+		t.Fatalf("route category alias failed: %v\n%s", err, aliasOut)
+	}
+}
+
+// Stray arguments, blank tenants and contradictory DB flags must fail before
+// any command runs, rather than being silently ignored.
+func TestCLIFlagCombinationValidation(t *testing.T) {
+	bin := buildCLI(t)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"stray positional arg", []string{"routes", "--category", "esign", "extra"}, "unexpected argument"},
+		{"blank tenant", []string{"verify", "--tenant", "   "}, "--tenant"},
+		{"memory with dsn", []string{"serve", "--db-dialect", "memory", "--db-dsn", "ignored.db", "--addr", ":0"}, "--db-dsn"},
+		{"migrate memory", []string{"migrate", "--db-dialect", "memory", "--db-dsn", "ignored.db"}, "persistent --db-dialect"},
+		{"empty addr", []string{"serve", "--addr", "  "}, "--addr"},
+		{"empty envelope", []string{"verify-seal", "--envelope", "  "}, "--envelope"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Command(bin, tc.args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected non-zero exit, got:\n%s", out)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("expected error containing %q, got:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+func TestCLIWorkflow(t *testing.T) {
+	bin := buildCLI(t)
 
 	// 1. routes subcommand
 	routesCmd := exec.Command(bin, "routes", "--category", "esign")

@@ -6,7 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
+
+var routeCategoryAliases = map[string]string{
+	"e_sign": "esign", "e sign": "esign", "signature": "esign", "vaults": "vault",
+	"dsars": "dsar", "breaches": "breach", "transfers": "transfer",
+	"retention_policies": "retention", "audits": "audit", "all_routes": "all",
+}
 
 // Built-in HTTP route path constants exposed by api.Server.
 const (
@@ -54,6 +62,20 @@ func NormalizePrefix(prefix string) string {
 		p = "/" + p
 	}
 	return strings.TrimRight(p, "/")
+}
+
+// ValidatePrefix rejects mount prefixes that Go's ServeMux would either panic
+// on (unbalanced wildcards) or silently interpret as something other than a
+// literal path prefix.
+func ValidatePrefix(prefix string) error {
+	p := NormalizePrefix(prefix)
+	if p == "" {
+		return nil
+	}
+	if strings.ContainsAny(p, "{}?*") || strings.ContainsAny(p, " \t\n\r") {
+		return fmt.Errorf("invalid mount prefix %q: use a literal path such as /api/compliance", prefix)
+	}
+	return nil
 }
 
 // SuggestClosestPath returns the closest candidate path to target using edit distance
@@ -105,9 +127,16 @@ func levenshtein(a, b string) int {
 // ResolvePredefined filters predefined routes by category ("all", "vault", "esign",
 // "consent", "dsar", "breach", "transfer", "retention", "audit").
 func ResolvePredefined(category string) ([]RouteSpec, error) {
-	cat := strings.ToLower(strings.TrimSpace(category))
+	if strings.TrimSpace(category) == "" {
+		return AllRoutes(), nil
+	}
+	cat, err := values.OneOfAliases("route category", category, routeCategoryAliases,
+		"all", "vault", "esign", "consent", "dsar", "breach", "transfer", "retention", "audit")
+	if err != nil {
+		return nil, err
+	}
 	all := AllRoutes()
-	if cat == "" || cat == "all" {
+	if cat == "all" {
 		return all, nil
 	}
 	var out []RouteSpec
@@ -115,9 +144,6 @@ func ResolvePredefined(category string) ([]RouteSpec, error) {
 		if r.Category == cat {
 			out = append(out, r)
 		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("unknown route category %q (available: all, vault, esign, consent, dsar, breach, transfer, retention, audit)", category)
 	}
 	return out, nil
 }

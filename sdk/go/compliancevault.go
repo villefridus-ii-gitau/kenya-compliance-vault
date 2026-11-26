@@ -24,10 +24,16 @@ type SQLDialect = sqlstore.Dialect
 type VerifyReport = verify.VerificationReport
 
 const (
-	DialectPostgres = sqlstore.DialectPostgres
-	DialectMySQL    = sqlstore.DialectMySQL
-	DialectSQLite   = sqlstore.DialectSQLite
+	DialectPostgres  = sqlstore.DialectPostgres
+	DialectMySQL     = sqlstore.DialectMySQL
+	DialectSQLite    = sqlstore.DialectSQLite
+	DialectSQLServer = sqlstore.DialectSQLServer
+	DialectOracle    = sqlstore.DialectOracle
 )
+
+// NormalizeDialect accepts common alternative spellings of database providers
+// and returns the canonical Dialect, or an error listing supported providers.
+func NormalizeDialect(name string) (SQLDialect, error) { return sqlstore.NormalizeDialect(name) }
 
 // NewVault initializes a Kenya Compliance Vault using shared DB, dedicated DB, SplitStore, or memory.
 func NewVault(cfg Config) (*Vault, error) {

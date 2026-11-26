@@ -92,9 +92,18 @@ class TestPythonSDK(unittest.TestCase):
         self.assertEqual(client.health()["status"], "ok")
         self.assertEqual(len(client.list_routes()["routes"]), 1)
         self.assertEqual(client.upload_document("gck", "P1", "agree.pdf", b"%PDF")["id"], "rec_py_1")
-        self.assertEqual(client.grant_consent({"tenant_id": "gck"})["id"], "rec_py_1")
+        self.assertEqual(
+            client.grant_consent({"tenant_id": "gck", "subject_id": "P1", "purpose": "care", "policy_version": "v1"})["id"],
+            "rec_py_1",
+        )
         self.assertTrue(client.check_consent("gck", "P1", "care")["valid"])
-        self.assertEqual(client.create_envelope({"document_type": "care_agreement"})["id"], "env_py_1")
+        self.assertEqual(
+            client.create_envelope({
+                "document_type": "care_agreement", "document_id": "doc_1", "title": "Care Agreement",
+                "signers": [{"id": "s1", "name": "Jane", "email": "jane@example.ke"}],
+            })["id"],
+            "env_py_1",
+        )
         self.assertEqual(client.send_envelope("gck", "env_py_1")["status"], "completed")
         self.assertEqual(client.sign_envelope("env_py_1", {"signer_id": "s1"})["status"], "completed")
         self.assertTrue(client.verify_seal("gck", "env_py_1")["valid"])

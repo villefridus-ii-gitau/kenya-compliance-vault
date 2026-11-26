@@ -13,6 +13,23 @@ import (
 	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
 )
 
+func TestSplitStoreWithNilBackendsFailsSafely(t *testing.T) {
+	s := store.NewSplitStore(nil, nil)
+	ctx := context.Background()
+	if err := s.Migrate(ctx); err == nil {
+		t.Fatal("expected ErrNotConfigured on Migrate")
+	}
+	if _, err := s.GetDocument(ctx, "", "d"); err == nil {
+		t.Fatal("expected ErrNotConfigured on GetDocument")
+	}
+	if _, err := s.ListAudit(ctx, store.Filter{}); err == nil {
+		t.Fatal("expected ErrNotConfigured on ListAudit")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func runStoreConformance(t *testing.T, st store.Store) {
 	t.Helper()
 	ctx := context.Background()

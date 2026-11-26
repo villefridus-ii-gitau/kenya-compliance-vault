@@ -47,9 +47,16 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 }
 
 // decodeJSON decodes a size-limited JSON body and writes a 400/413 response on failure.
+// Trailing data is rejected so a body such as `{"a":1}{"a":2}` cannot be used to
+// smuggle a second, silently ignored request past callers.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
 		writeDecodeError(w, err)
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "unexpected trailing JSON data")
 		return false
 	}
 	return true
@@ -89,6 +96,9 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 	if mux == nil || v == nil {
 		return nil, fmt.Errorf("mux and vault are required")
 	}
+	if err := routes.ValidatePrefix(opts.Prefix); err != nil {
+		return nil, err
+	}
 	srv := NewServer(v)
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	if prefix == "" {
@@ -102,6 +112,10 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 // ServeHTTP dispatches HTTP requests to the registered compliance endpoints.
 // All request bodies are size-limited before any handler reads them.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "compliance vault server is not configured")
+		return
+	}
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
 	}
@@ -206,9 +220,15 @@ func (s *Server) handleDocuments(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer f.Close()
-			data, err := io.ReadAll(f)
+			// The request body is already capped, but bound the file part too so
+			// a multipart parser cannot hand us an unexpectedly large reader.
+			data, err := io.ReadAll(io.LimitReader(f, MaxRequestBodyBytes+1))
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if int64(len(data)) > MaxRequestBodyBytes {
+				writeError(w, http.StatusRequestEntityTooLarge, "uploaded file too large")
 				return
 			}
 			req.Data = data
@@ -775,7 +795,15 @@ func (s *Server) handleLicenses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLicensesExpiring(w http.ResponseWriter, r *http.Request) {
-	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	var days int
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "days must be a non-negative integer")
+			return
+		}
+		days = parsed
+	}
 	list, err := s.Vault.Retention.ListExpiringLicenses(r.Context(), r.URL.Query().Get("tenant_id"), days, time.Now().UTC())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -808,15 +836,20 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Payload map[string]any `json:"payload"`
-		Text    string         `json:"text"`
+		Payload json.RawMessage `json:"payload"`
+		Text    string          `json:"text"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	resp := map[string]any{}
-	if body.Payload != nil {
-		resp["redacted_payload"] = redaction.RedactMap(body.Payload)
+	if len(body.Payload) > 0 && string(body.Payload) != "null" {
+		var payload any
+		if err := json.Unmarshal(body.Payload, &payload); err != nil {
+			writeError(w, http.StatusBadRequest, "payload must be valid JSON")
+			return
+		}
+		resp["redacted_payload"] = redaction.RedactValue(payload)
 	}
 	if body.Text != "" {
 		resp["redacted_text"] = redaction.RedactString(body.Text)

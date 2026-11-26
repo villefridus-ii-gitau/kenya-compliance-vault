@@ -13,6 +13,24 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+)
+
+// Accepted spellings for consent metadata. A typo in lawful_basis or
+// proof_method would otherwise weaken the §32/§33 consent evidence chain.
+var (
+	subjectTypeAliases = map[string]string{
+		"data_subject": "data_subject", "minor": "child", "customer": "customer",
+	}
+	lawfulBasisAliases = map[string]string{
+		"legal obligation": "legal_obligation", "legitimate interests": "legitimate_interest",
+		"legitimate_interest": "legitimate_interest", "vital interests": "vital_interest",
+		"public interest": "public_task",
+	}
+	proofMethodAliases = map[string]string{
+		"e_signature": "esign", "digital_signature": "esign", "paper": "paper_scan",
+		"web_form": "web_form", "explicit affirmative": "explicit_affirmative",
+	}
 )
 
 // ErrGuardianConsentRequired enforces DPA 2019 Section 33: processing personal
@@ -70,12 +88,36 @@ func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*s
 	}
 	if req.SubjectType == "" {
 		req.SubjectType = "patient"
+	} else {
+		resolved, err := values.OneOfAliases("subject_type", req.SubjectType, subjectTypeAliases,
+			"patient", "child", "caregiver", "guardian", "franchisee", "customer", "data_subject", "organization", "staff")
+		if err != nil {
+			return nil, err
+		}
+		req.SubjectType = resolved
 	}
 	if req.LawfulBasis == "" {
 		req.LawfulBasis = "consent"
+	} else {
+		resolved, err := values.OneOfAliases("lawful_basis", req.LawfulBasis, lawfulBasisAliases,
+			"consent", "contract", "legal_obligation", "vital_interest", "public_task", "legitimate_interest")
+		if err != nil {
+			return nil, err
+		}
+		req.LawfulBasis = resolved
 	}
 	if req.ProofMethod == "" {
 		req.ProofMethod = "explicit_affirmative"
+	} else {
+		resolved, err := values.OneOfAliases("proof_method", req.ProofMethod, proofMethodAliases,
+			"checkbox", "esign", "paper_scan", "otp", "explicit_affirmative", "web_form", "verbal")
+		if err != nil {
+			return nil, err
+		}
+		req.ProofMethod = resolved
+	}
+	if req.ExpiresInDays < 0 {
+		return nil, fmt.Errorf("expires_in_days must not be negative (got %d)", req.ExpiresInDays)
 	}
 
 	now := time.Now().UTC()

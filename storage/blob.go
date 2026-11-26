@@ -7,11 +7,17 @@ import (
 	"errors"
 )
 
+// MaxBlobBytes bounds the size of a single document blob accepted by the
+// bundled BlobStore implementations (matching the HTTP API's request limit).
+const MaxBlobBytes int64 = 32 << 20 // 32 MiB
+
 var (
 	// ErrBlobNotFound is returned when a requested document blob key does not exist.
 	ErrBlobNotFound = errors.New("document blob not found")
 	// ErrBlobTampered is returned when stored bytes fail SHA-256 or AES-GCM integrity verification.
 	ErrBlobTampered = errors.New("document blob failed integrity verification")
+	// ErrBlobTooLarge is returned when a blob exceeds MaxBlobBytes.
+	ErrBlobTooLarge = errors.New("document blob exceeds the maximum allowed size")
 )
 
 // BlobStore persists and retrieves encrypted document bytes with SHA-256 verification.

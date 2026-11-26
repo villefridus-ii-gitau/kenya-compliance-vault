@@ -5,11 +5,13 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -23,7 +25,30 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
 	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
+
+// classificationAliases accepts common spellings of DPA sensitivity levels so
+// that a typo cannot silently downgrade a sensitive health record to "personal".
+var classificationAliases = map[string]string{
+	"open":          string(store.ClassPublic),
+	"confidential":  string(store.ClassInternal),
+	"pii":           string(store.ClassPersonal),
+	"sensitive":     string(store.ClassSensitiveHealth),
+	"health":        string(store.ClassSensitiveHealth),
+	"phi":           string(store.ClassSensitiveHealth),
+	"sensitive_pii": string(store.ClassSensitiveHealth),
+}
+
+// ErrInvalidClassification is returned for an unknown document classification.
+var ErrInvalidClassification = errors.New("invalid document classification")
+
+// MaxDocumentBytes is the largest document accepted by UploadDocument, even
+// when the library is called directly without the HTTP layer.
+const MaxDocumentBytes = storage.MaxBlobBytes
+
+// ErrDocumentTooLarge is returned when an uploaded document exceeds MaxDocumentBytes.
+var ErrDocumentTooLarge = storage.ErrBlobTooLarge
 
 // Config configures how ComplianceVault connects to storage, databases, and cryptographic keys.
 //
@@ -95,8 +120,45 @@ func New(cfg Config) (*ComplianceVault, error) {
 	if len(cfg.EncryptionKey) != 0 && len(cfg.EncryptionKey) != 32 {
 		return nil, fmt.Errorf("%w: got %d bytes", crypto.ErrInvalidKeySize, len(cfg.EncryptionKey))
 	}
+	// Normalize database provider names up front. Without this a typo such as
+	// "postgress" could be silently ignored by callers that fall back to an
+	// in-memory store, losing all compliance records after a restart.
+	if cfg.Dialect != "" {
+		d, err := sqlstore.NormalizeDialect(string(cfg.Dialect))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Dialect = d
+	}
+	if cfg.AuditDBDialect != "" {
+		d, err := sqlstore.NormalizeDialect(string(cfg.AuditDBDialect))
+		if err != nil {
+			return nil, err
+		}
+		cfg.AuditDBDialect = d
+	}
+	// Reject mismatched or malformed Ed25519 keys before any seal is created;
+	// otherwise every KICA §83P seal would be unverifiable with the configured
+	// public key. A private key alone is enough: derive the matching public key.
+	if len(cfg.SigningPrivKey) != 0 && len(cfg.SigningPrivKey) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("%w: private key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(cfg.SigningPrivKey), ed25519.PrivateKeySize)
+	}
+	if len(cfg.SigningPubKey) != 0 && len(cfg.SigningPubKey) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%w: public key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(cfg.SigningPubKey), ed25519.PublicKeySize)
+	}
+	if len(cfg.SigningPrivKey) == ed25519.PrivateKeySize {
+		derived := cfg.SigningPrivKey.Public().(ed25519.PublicKey)
+		if len(cfg.SigningPubKey) == 0 {
+			cfg.SigningPubKey = derived
+		} else if !bytes.Equal(cfg.SigningPubKey, derived) {
+			return nil, fmt.Errorf("%w: public key does not match private key", crypto.ErrInvalidSigningKey)
+		}
+	}
 
 	st := cfg.Store
+	if isNil(st) {
+		st = nil
+	}
 	if st == nil {
 		switch {
 		case cfg.SharedSQLDB != nil:
@@ -165,6 +227,9 @@ func New(cfg Config) (*ComplianceVault, error) {
 	}
 
 	blobs := cfg.BlobStore
+	if isNil(blobs) {
+		blobs = nil
+	}
 	ownsBlobs := false
 	if blobs == nil {
 		if cfg.BlobDir != "" {
@@ -254,8 +319,18 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 	if strings.TrimSpace(req.FileName) == "" || len(req.Data) == 0 {
 		return nil, fmt.Errorf("file_name and non-empty data are required")
 	}
+	if int64(len(req.Data)) > MaxDocumentBytes {
+		return nil, fmt.Errorf("%w: %d bytes (maximum %d)", ErrDocumentTooLarge, len(req.Data), MaxDocumentBytes)
+	}
 	if req.Classification == "" {
 		req.Classification = store.ClassPersonal
+	} else {
+		class, err := values.OneOfAliases("document classification", string(req.Classification), classificationAliases,
+			string(store.ClassPublic), string(store.ClassInternal), string(store.ClassPersonal), string(store.ClassSensitiveHealth))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidClassification, err)
+		}
+		req.Classification = store.DataClassification(class)
 	}
 	if req.ContentType == "" {
 		req.ContentType = "application/pdf"
@@ -263,11 +338,17 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 	if req.Category == "" {
 		req.Category = "general"
 	}
+	if req.RetentionDays < 0 {
+		return nil, fmt.Errorf("retention_days must not be negative (got %d)", req.RetentionDays)
+	}
 
 	id := crypto.RandomID("doc")
-	tenantPrefix := req.TenantID
-	if tenantPrefix == "" {
-		tenantPrefix = "default"
+	// A tenant ID is caller-controlled. Treat it like a file name when building
+	// the blob key so "../tenant" or "tenant/subdir" cannot escape or reshape
+	// the storage namespace.
+	tenantPrefix := "default"
+	if strings.TrimSpace(req.TenantID) != "" {
+		tenantPrefix = sanitizeKeyPart(req.TenantID)
 	}
 	blobKey := fmt.Sprintf("%s/%s_%s", tenantPrefix, id, sanitizeKeyPart(req.FileName))
 	sha, size, err := v.Blobs.Put(ctx, blobKey, req.Data)
@@ -335,6 +416,21 @@ func (v *ComplianceVault) DownloadDocument(ctx context.Context, tenantID, docID,
 	return doc, data, nil
 }
 
+// isNil detects both a nil interface and an interface holding a typed nil
+// pointer/map/slice, which otherwise slips past `if x == nil` and panics later.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func sanitizeKeyPart(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -347,5 +443,17 @@ func sanitizeKeyPart(s string) string {
 	if b.Len() == 0 {
 		return "blob"
 	}
-	return b.String()
+	// "." and ".." are technically made of allowed characters but are never a
+	// safe path component (and ".." as a tenant would escape the blob root).
+	out := b.String()
+	if out == "." || out == ".." {
+		return "blob"
+	}
+	// Bound the file-name component so a very long name cannot overflow the
+	// filesystem's per-component limit.
+	const maxKeyPart = 180
+	if len(out) > maxKeyPart {
+		out = out[:maxKeyPart]
+	}
+	return out
 }

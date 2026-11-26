@@ -4,6 +4,8 @@ package memory
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
@@ -40,6 +42,12 @@ func NewBlobStore(aesKey []byte) (*BlobStore, error) {
 
 // Put stores data (encrypting if configured) and returns its plaintext SHA-256 and size.
 func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int64, error) {
+	if strings.TrimSpace(key) == "" {
+		return "", 0, fmt.Errorf("invalid empty blob key")
+	}
+	if int64(len(data)) > storage.MaxBlobBytes {
+		return "", 0, fmt.Errorf("%w: %d bytes (maximum %d)", storage.ErrBlobTooLarge, len(data), storage.MaxBlobBytes)
+	}
 	plainSHA := crypto.SHA256Hex(data)
 	stored := append([]byte(nil), data...)
 	if len(s.aesKey) == 32 {

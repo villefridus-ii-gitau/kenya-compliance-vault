@@ -9,7 +9,17 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
+
+// dsarRightAliases accepts common spellings of statutory DPA rights so a
+// misspelled right_type gets either normalized or a clear error, never a
+// silently wrong statutory deadline.
+var dsarRightAliases = map[string]string{
+	"access_request": "access", "subject_access": "access", "delete": "erasure",
+	"erasure_request": "erasure", "rectify": "rectification", "correction": "rectification",
+	"object": "objection", "restrict": "restriction", "portability_request": "portability",
+}
 
 // SubmitDSARRequest captures a data subject request under Kenya DPA §§26–36.
 type SubmitDSARRequest struct {
@@ -38,6 +48,14 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 	if strings.TrimSpace(req.SubjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
 	}
+	resolved, err := values.OneOfAliases("DSAR right_type", string(req.RightType), dsarRightAliases,
+		string(store.RightAccess), string(store.RightRectification), string(store.RightErasure),
+		string(store.RightObjection), string(store.RightRestriction), string(store.RightPortability))
+	if err != nil {
+		return nil, err
+	}
+	req.RightType = store.DSARRight(resolved)
+
 	slaDays := 14
 	switch req.RightType {
 	case store.RightAccess, store.RightObjection:

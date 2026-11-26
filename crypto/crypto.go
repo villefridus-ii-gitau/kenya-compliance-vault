@@ -25,6 +25,17 @@ var ErrInvalidKeySize = errors.New("AES-256 key must be exactly 32 bytes")
 // ErrCiphertextTooShort is returned when encrypted payload is malformed or truncated.
 var ErrCiphertextTooShort = errors.New("ciphertext shorter than AES-GCM nonce")
 
+// ErrInvalidSigningKey is returned when an Ed25519 signing key has the wrong
+// size or when the supplied public key does not match the private key.
+var ErrInvalidSigningKey = errors.New("invalid Ed25519 signing key")
+
+// ErrTokenTooLarge is returned when a requested random token is unreasonably large.
+var ErrTokenTooLarge = errors.New("requested random token is too large")
+
+// maxTokenBytes bounds direct RandomToken calls so a typo (or hostile input)
+// cannot trigger a multi-gigabyte allocation.
+const maxTokenBytes = 1 << 20
+
 // GenerateAESKey returns a cryptographically random 32-byte AES-256 key.
 func GenerateAESKey() ([]byte, error) {
 	key := make([]byte, 32)
@@ -90,6 +101,9 @@ func RandomToken(nBytes int) (string, error) {
 	if nBytes <= 0 {
 		nBytes = 24
 	}
+	if nBytes > maxTokenBytes {
+		return "", fmt.Errorf("%w: %d bytes (maximum %d)", ErrTokenTooLarge, nBytes, maxTokenBytes)
+	}
 	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -112,7 +126,21 @@ func RandomID(prefix string) string {
 	if prefix == "" {
 		return tok
 	}
-	return prefix + "_" + tok
+	// Keep generated identifiers safe to embed in paths, filenames and URLs
+	// even when a caller passes an untrusted prefix.
+	var b strings.Builder
+	for _, r := range prefix {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.Trim(b.String(), "_-")
+	if clean == "" {
+		return tok
+	}
+	return clean + "_" + tok
 }
 
 // HashEqual compares two hex-encoded digests (for example a signing token hash)
@@ -130,10 +158,28 @@ func GenerateSigningKeyPair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	return pub, priv, nil
 }
 
-// SignEd25519 signs payload with priv and returns a standard base64-encoded signature.
-func SignEd25519(priv ed25519.PrivateKey, payload []byte) string {
+// SignEd25519Checked signs payload with priv and returns a standard
+// base64-encoded signature. Unlike the legacy SignEd25519 helper it reports a
+// malformed key instead of panicking, so it is safe for data that came from a
+// config file, HTTP request or SDK caller.
+func SignEd25519Checked(priv ed25519.PrivateKey, payload []byte) (string, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return "", fmt.Errorf("%w: private key is %d bytes, want %d", ErrInvalidSigningKey, len(priv), ed25519.PrivateKeySize)
+	}
 	sig := ed25519.Sign(priv, payload)
-	return base64.StdEncoding.EncodeToString(sig)
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// SignEd25519 signs payload with priv and returns a standard base64-encoded signature.
+// An invalid key returns an empty string (and VerifyEd25519 will reject the
+// result) rather than panicking: ed25519.Sign panics on malformed keys, which a
+// public library must never do because of caller-supplied configuration.
+func SignEd25519(priv ed25519.PrivateKey, payload []byte) string {
+	sig, err := SignEd25519Checked(priv, payload)
+	if err != nil {
+		return ""
+	}
+	return sig
 }
 
 // VerifyEd25519 verifies a base64-encoded Ed25519 signature against pub and payload.
@@ -156,11 +202,13 @@ func SignWebhookHMAC(secret string, body []byte) string {
 }
 
 // VerifyWebhookHMAC verifies an HMAC-SHA256 webhook signature in constant time,
-// accepting either raw hex or "sha256=<hex>" headers.
+// accepting raw hex or the common "sha256=<hex>", "sha256:<hex>" and
+// "SHA256=<hex>" header spellings.
 func VerifyWebhookHMAC(secret string, body []byte, sig string) bool {
 	clean := strings.TrimSpace(sig)
-	clean = strings.TrimPrefix(clean, "sha256=")
-	clean = strings.TrimPrefix(clean, "SHA256=")
+	for _, prefix := range []string{"sha256=", "SHA256=", "Sha256=", "sha256:", "SHA256:"} {
+		clean = strings.TrimPrefix(clean, prefix)
+	}
 	got, err := hex.DecodeString(clean)
 	if err != nil {
 		return false

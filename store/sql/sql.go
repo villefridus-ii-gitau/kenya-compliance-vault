@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
 
 // Dialect selects SQL quoting, placeholder, and DDL conventions.
@@ -30,6 +32,70 @@ const (
 	DialectSQLServer Dialect = "sqlserver"
 	DialectOracle    Dialect = "oracle"
 )
+
+// dialectAliases maps common alternative names and frequent misspellings of
+// database providers to the canonical dialect. It lets a config file say
+// "PostgreSQL" or "sqllite" without silently falling back to a different DB.
+var dialectAliases = map[string]string{
+	"postgresql":  string(DialectPostgres),
+	"pg":          string(DialectPostgres),
+	"psql":        string(DialectPostgres),
+	"postgress":   string(DialectPostgres),
+	"post_gres":   string(DialectPostgres),
+	"postres":     string(DialectPostgres),
+	"postgresq":   string(DialectPostgres),
+	"maria":       string(DialectMySQL),
+	"mariadb":     string(DialectMySQL),
+	"my_sql":      string(DialectMySQL),
+	"sqlite3":     string(DialectSQLite),
+	"sqllite":     string(DialectSQLite),
+	"sql_lite":    string(DialectSQLite),
+	"mssql":       string(DialectSQLServer),
+	"ms_sql":      string(DialectSQLServer),
+	"sql_server":  string(DialectSQLServer),
+	"sqlserverdb": string(DialectSQLServer),
+	"ora":         string(DialectOracle),
+	"oracledb":    string(DialectOracle),
+	"oracle_db":   string(DialectOracle),
+	"postgres_db": string(DialectPostgres),
+	"mysql_db":    string(DialectMySQL),
+	"sqlite_db":   string(DialectSQLite),
+}
+
+// SupportedDialects lists the canonical dialect names accepted by this package.
+func SupportedDialects() []Dialect {
+	return []Dialect{DialectPostgres, DialectMySQL, DialectSQLite, DialectSQLServer, DialectOracle}
+}
+
+// NormalizeDialect resolves a user-supplied database provider name (including
+// common aliases and misspellings) to a canonical Dialect. Unknown values are
+// rejected with an error that lists the supported providers and suggests the
+// closest one, instead of silently choosing a different backend.
+func NormalizeDialect(name string) (Dialect, error) {
+	allowed := make([]string, 0, len(dialectAliases)+5)
+	for _, d := range SupportedDialects() {
+		allowed = append(allowed, string(d))
+	}
+	// Include aliases as candidates so a typo of an alias ("mariadbh") suggests
+	// the alias that resolves correctly.
+	for alias := range dialectAliases {
+		allowed = append(allowed, alias)
+	}
+	sort.Strings(allowed)
+	resolved, err := values.OneOfAliases("SQL dialect", name, dialectAliases, allowed...)
+	if err != nil {
+		// Report only canonical dialects in the error; aliases are accepted but
+		// are not the documented choices.
+		if inv, ok := err.(*values.InvalidError); ok {
+			inv.Allowed = make([]string, 0, len(SupportedDialects()))
+			for _, d := range SupportedDialects() {
+				inv.Allowed = append(inv.Allowed, string(d))
+			}
+		}
+		return "", err
+	}
+	return Dialect(resolved), nil
+}
 
 // Options configures SQL store dialect, table prefix, and optional schema isolation.
 type Options struct {
@@ -50,6 +116,12 @@ var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 func normalizeOptions(opts Options) (Options, error) {
 	if opts.Dialect == "" {
 		opts.Dialect = DialectPostgres
+	} else {
+		normalized, err := NormalizeDialect(string(opts.Dialect))
+		if err != nil {
+			return opts, err
+		}
+		opts.Dialect = normalized
 	}
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "kcv_"
@@ -79,13 +151,18 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 // Open opens a dedicated compliance database connection and pings it.
 // Ensure the appropriate driver is registered (e.g. blank-import store/sql/drivers).
 func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("dsn is required for a dedicated SQL store (use \":memory:\" for an ephemeral SQLite database)")
+	}
 	opts.Dialect = dialect
 	cleanOpts, err := normalizeOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 	var driver string
-	switch dialect {
+	// Use the normalized dialect so aliases and misspellings select the real
+	// driver instead of failing type switches further down the line.
+	switch cleanOpts.Dialect {
 	case DialectPostgres:
 		driver = "postgres"
 	case DialectMySQL:
@@ -93,15 +170,15 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	case DialectSQLite:
 		driver = "sqlite"
 	default:
-		return nil, fmt.Errorf("direct Open not built-in for %q; pass *sql.DB to NewFromStdDB", dialect)
+		return nil, fmt.Errorf("direct Open not built-in for %q; pass *sql.DB to NewFromStdDB", cleanOpts.Dialect)
 	}
 	db, err := stdsql.Open(driver, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s db: %w", dialect, err)
+		return nil, fmt.Errorf("opening %s db: %w", cleanOpts.Dialect, err)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("connecting to %s db: %w", dialect, err)
+		return nil, fmt.Errorf("connecting to %s db: %w", cleanOpts.Dialect, err)
 	}
 	return &Store{db: db, opts: cleanOpts, ownsDB: true}, nil
 }

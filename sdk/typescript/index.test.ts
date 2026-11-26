@@ -63,9 +63,22 @@ test('KenyaComplianceVaultClient executes all requests and handles HTTP errors',
       ).id,
       'ok_1',
     );
-    assert.equal((await client.grantConsent({ tenant_id: 'gck' })).id, 'ok_1');
+    assert.equal(
+      (await client.grantConsent({ tenant_id: 'gck', subject_id: 'P1', purpose: 'care', policy_version: 'v1' })).id,
+      'ok_1',
+    );
     assert.equal((await client.checkConsent('gck', 'P1', 'care')).valid, true);
-    assert.equal((await client.createEnvelope({ tenant_id: 'gck' })).id, 'ok_1');
+    assert.equal(
+      (
+        await client.createEnvelope({
+          tenant_id: 'gck',
+          document_id: 'doc_1',
+          title: 'Care Agreement',
+          signers: [{ id: 's1', name: 'Jane', email: 'jane@example.ke' }],
+        })
+      ).id,
+      'ok_1',
+    );
     assert.equal((await client.sendEnvelope('gck', 'env_1')).id, 'ok_1');
     assert.equal((await client.signEnvelope('env_1', { signer_id: 's1' })).id, 'ok_1');
     assert.equal((await client.verifySeal('gck', 'env_1')).valid, true);

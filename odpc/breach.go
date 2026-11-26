@@ -9,6 +9,19 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+)
+
+// breachRoleAliases and riskLevelAliases normalize risk/role labels. In
+// particular, a capitalised "HIGH" must still be treated as high risk so the
+// DPA §43 subject-notification flag in readiness checks remains correct.
+var (
+	breachRoleAliases = map[string]string{
+		"data_controller": "controller", "data_processor": "processor", "controller": "controller", "processor": "processor",
+	}
+	riskLevelAliases = map[string]string{
+		"moderate": "medium", "severe": "high", "low_risk": "low", "high_risk": "high", "critical_risk": "critical",
+	}
 )
 
 // ReportBreachRequest captures a personal data breach discovery under DPA §43.
@@ -43,8 +56,17 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 	if strings.TrimSpace(req.Title) == "" {
 		return nil, fmt.Errorf("breach title is required")
 	}
+	if req.AffectedCount < 0 {
+		return nil, fmt.Errorf("affected_count must not be negative (got %d)", req.AffectedCount)
+	}
 	if req.ReportedByRole == "" {
 		req.ReportedByRole = "controller"
+	} else {
+		resolved, err := values.OneOfAliases("reported_by_role", req.ReportedByRole, breachRoleAliases, "controller", "processor")
+		if err != nil {
+			return nil, err
+		}
+		req.ReportedByRole = resolved
 	}
 	if req.RiskLevel == "" {
 		if req.SensitiveData {
@@ -52,6 +74,12 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 		} else {
 			req.RiskLevel = "medium"
 		}
+	} else {
+		resolved, err := values.OneOfAliases("risk_level", req.RiskLevel, riskLevelAliases, "low", "medium", "high", "critical")
+		if err != nil {
+			return nil, err
+		}
+		req.RiskLevel = resolved
 	}
 	disc := time.Now().UTC()
 	if req.DiscoveredAt != nil && !req.DiscoveredAt.IsZero() {

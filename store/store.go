@@ -8,6 +8,11 @@ import (
 // ErrNotFound is returned when a requested compliance record does not exist.
 var ErrNotFound = errors.New("record not found")
 
+// ErrNotConfigured is returned by a Store that was built with a nil backend.
+// Constructors keep working instead of panicking later on the first call, so a
+// misconfigured application fails with a readable error.
+var ErrNotConfigured = errors.New("store backend is not configured")
+
 // Filter constrains list queries across Store implementations.
 type Filter struct {
 	TenantID  string
@@ -72,9 +77,93 @@ type SplitStore struct {
 	AuditStore Store
 }
 
-// NewSplitStore creates a hybrid Store that separates operational records from audit logs.
+// NewSplitStore creates a hybrid Store that separates operational records from
+// audit logs. Nil backends are replaced by a safe stub that returns
+// ErrNotConfigured instead of causing a nil-pointer panic on first use.
 func NewSplitStore(primary, auditStore Store) *SplitStore {
+	if primary == nil {
+		primary = unconfiguredStore{}
+	}
+	if auditStore == nil {
+		auditStore = primary
+	}
 	return &SplitStore{Primary: primary, AuditStore: auditStore}
+}
+
+// unconfiguredStore implements Store without any backend. It lets callers keep
+// the ergonomic "constructor returns one value" API while failing safely.
+type unconfiguredStore struct{}
+
+func (unconfiguredStore) Migrate(context.Context) error { return ErrNotConfigured }
+func (unconfiguredStore) DriverInfo() string            { return "unconfigured" }
+func (unconfiguredStore) Close() error                  { return nil }
+func (unconfiguredStore) SaveDocument(context.Context, *Document) error {
+	return ErrNotConfigured
+}
+func (unconfiguredStore) GetDocument(context.Context, string, string) (*Document, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListDocuments(context.Context, Filter) ([]*Document, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveEnvelope(context.Context, *Envelope) error { return ErrNotConfigured }
+func (unconfiguredStore) GetEnvelope(context.Context, string, string) (*Envelope, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) GetEnvelopeByExternalID(context.Context, string) (*Envelope, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListEnvelopes(context.Context, Filter) ([]*Envelope, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveConsent(context.Context, *ConsentRecord) error { return ErrNotConfigured }
+func (unconfiguredStore) GetConsent(context.Context, string, string) (*ConsentRecord, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListConsents(context.Context, Filter) ([]*ConsentRecord, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveDSAR(context.Context, *DSARRequest) error { return ErrNotConfigured }
+func (unconfiguredStore) GetDSAR(context.Context, string, string) (*DSARRequest, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListDSARs(context.Context, Filter) ([]*DSARRequest, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveBreach(context.Context, *BreachIncident) error { return ErrNotConfigured }
+func (unconfiguredStore) GetBreach(context.Context, string, string) (*BreachIncident, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListBreaches(context.Context, Filter) ([]*BreachIncident, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveTransfer(context.Context, *CrossBorderTransfer) error {
+	return ErrNotConfigured
+}
+func (unconfiguredStore) ListTransfers(context.Context, Filter) ([]*CrossBorderTransfer, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveRetentionPolicy(context.Context, *RetentionPolicy) error {
+	return ErrNotConfigured
+}
+func (unconfiguredStore) GetRetentionPolicy(context.Context, string, string) (*RetentionPolicy, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListRetentionPolicies(context.Context, Filter) ([]*RetentionPolicy, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) SaveLicense(context.Context, *ComplianceLicense) error {
+	return ErrNotConfigured
+}
+func (unconfiguredStore) ListLicenses(context.Context, Filter) ([]*ComplianceLicense, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) AppendAudit(context.Context, *AuditEntry) error { return ErrNotConfigured }
+func (unconfiguredStore) GetLatestAudit(context.Context, string) (*AuditEntry, error) {
+	return nil, ErrNotConfigured
+}
+func (unconfiguredStore) ListAudit(context.Context, Filter) ([]*AuditEntry, error) {
+	return nil, ErrNotConfigured
 }
 
 func (s *SplitStore) Migrate(ctx context.Context) error {

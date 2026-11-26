@@ -61,6 +61,9 @@ func (l *Logger) tenantLock(tenantID string) *sync.Mutex {
 // Record scrubs PII from ev.Details, chains to the previous entry hash for the
 // tenant, and persists the resulting AuditEntry.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
+	if l == nil || l.store == nil {
+		return nil, fmt.Errorf("audit logger is not configured")
+	}
 	lock := l.tenantLock(ev.TenantID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -107,12 +110,18 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 
 // List returns audit entries filtered by f.
 func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if l == nil || l.store == nil {
+		return nil, fmt.Errorf("audit logger is not configured")
+	}
 	return l.store.ListAudit(ctx, f)
 }
 
 // VerifyChain walks the entire audit chain for tenantID and verifies sequence
 // continuity, PrevHash linkage, and recomputed EntryHash digests.
 func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
+	if l == nil || l.store == nil {
+		return nil, fmt.Errorf("audit logger is not configured")
+	}
 	entries, err := l.store.ListAudit(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err

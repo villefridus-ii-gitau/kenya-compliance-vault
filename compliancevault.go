@@ -95,6 +95,8 @@ const (
 
 	// MaxRequestBodyBytes is the maximum accepted HTTP request body size.
 	MaxRequestBodyBytes = api.MaxRequestBodyBytes
+	// MaxDocumentBytes is the maximum accepted direct UploadDocument size.
+	MaxDocumentBytes = vault.MaxDocumentBytes
 
 	ClassPublic          = store.ClassPublic
 	ClassInternal        = store.ClassInternal
@@ -121,6 +123,12 @@ var (
 	ErrBlobNotFound               = storage.ErrBlobNotFound
 	ErrBlobTampered               = storage.ErrBlobTampered
 	ErrInvalidKeySize             = crypto.ErrInvalidKeySize
+	ErrInvalidSigningKey          = crypto.ErrInvalidSigningKey
+	ErrTokenTooLarge              = crypto.ErrTokenTooLarge
+	ErrInvalidClassification      = vault.ErrInvalidClassification
+	ErrDocumentTooLarge           = vault.ErrDocumentTooLarge
+	ErrBlobTooLarge               = storage.ErrBlobTooLarge
+	ErrNotConfigured              = store.ErrNotConfigured
 	ErrInvalidSigningToken        = esign.ErrInvalidSigningToken
 	ErrOutOfOrderSigner           = esign.ErrOutOfOrderSigner
 	ErrKICAExcludedDocument       = esign.ErrKICAExcludedDocument
@@ -173,6 +181,14 @@ func VerifyAuditChain(ctx context.Context, v *Vault, tenantID string) (*AuditVer
 
 // ---- Cryptographic helpers ----------------------------------------------
 
+// NormalizeDialect resolves a database provider name (including common aliases
+// and misspellings such as "postgresql", "sqllite" or "MariaDB") to a canonical
+// Dialect. Unknown names return an error with the supported providers.
+func NormalizeDialect(name string) (Dialect, error) { return sqlstore.NormalizeDialect(name) }
+
+// SupportedDialects lists every SQL dialect this build recognizes.
+func SupportedDialects() []Dialect { return sqlstore.SupportedDialects() }
+
 // GenerateAESKey returns a cryptographically random 32-byte AES-256 key.
 func GenerateAESKey() ([]byte, error) { return crypto.GenerateAESKey() }
 
@@ -190,8 +206,14 @@ func GenerateSigningKeyPair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	return crypto.GenerateSigningKeyPair()
 }
 
-// Sign returns a base64-encoded Ed25519 signature over payload.
+// Sign returns a base64-encoded Ed25519 signature over payload. A malformed key
+// yields an empty string instead of a panic; use SignChecked to get the error.
 func Sign(priv ed25519.PrivateKey, payload []byte) string { return crypto.SignEd25519(priv, payload) }
+
+// SignChecked signs payload and reports malformed signing keys as an error.
+func SignChecked(priv ed25519.PrivateKey, payload []byte) (string, error) {
+	return crypto.SignEd25519Checked(priv, payload)
+}
 
 // VerifySignature verifies a base64-encoded Ed25519 signature in constant time.
 func VerifySignature(pub ed25519.PublicKey, payload []byte, sig string) bool {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/api"
@@ -33,6 +34,7 @@ func main() {
 		fs := flag.NewFlagSet("routes", flag.ExitOnError)
 		cat := fs.String("category", "all", "Route category (all, vault, esign, consent, dsar, breach, transfer, retention, audit)")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
 		list, err := routes.ResolvePredefined(*cat)
 		must(err)
 		printJSON(list)
@@ -44,6 +46,10 @@ func main() {
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix (prevents collisions in shared app DBs)")
 		schema := fs.String("db-schema", "", "Optional SQL schema (e.g. compliance)")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
+		if strings.EqualFold(strings.TrimSpace(*dialect), "memory") {
+			must(fmt.Errorf("migrate requires a persistent --db-dialect (sqlite, postgres, mysql); memory cannot be migrated"))
+		}
 		v, err := vault.New(vault.Config{
 			Dialect:     sqlstore.Dialect(*dialect),
 			DSN:         *dsn,
@@ -62,9 +68,11 @@ func main() {
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
+		tenantID := validateTenant(*tenant)
 		v := openVault(*dialect, *dsn, *prefix, "", "")
 		defer v.Close()
-		rep, err := v.Readiness.Check(context.Background(), *tenant)
+		rep, err := v.Readiness.Check(context.Background(), tenantID)
 		must(err)
 		printJSON(rep)
 		if !rep.Compliant {
@@ -78,9 +86,11 @@ func main() {
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
+		tenantID := validateTenant(*tenant)
 		v := openVault(*dialect, *dsn, *prefix, "", "")
 		defer v.Close()
-		ver, err := v.Audit.VerifyChain(context.Background(), *tenant)
+		ver, err := v.Audit.VerifyChain(context.Background(), tenantID)
 		must(err)
 		printJSON(ver)
 		if !ver.Valid {
@@ -96,12 +106,14 @@ func main() {
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		envID := fs.String("envelope", "", "Envelope ID")
 		_ = fs.Parse(os.Args[2:])
-		if *envID == "" {
+		mustNoExtraArgs(fs)
+		if strings.TrimSpace(*envID) == "" {
 			must(fmt.Errorf("--envelope is required"))
 		}
+		tenantID := validateTenant(*tenant)
 		v := openVault(*dialect, *dsn, *prefix, "", *blobDir)
 		defer v.Close()
-		ver, err := v.ESign.VerifySeal(context.Background(), *tenant, *envID)
+		ver, err := v.ESign.VerifySeal(context.Background(), tenantID, *envID)
 		must(err)
 		printJSON(ver)
 		if !ver.Valid {
@@ -118,6 +130,8 @@ func main() {
 		tenant := fs.String("tenant", "cli-verify", "Tenant ID")
 		asJSON := fs.Bool("json", false, "Print report as JSON")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
+		tenantID := validateTenant(*tenant)
 		v := openVault(*dialect, *dsn, *prefix, "", *blobDir)
 		defer v.Close()
 		srv := api.NewServer(v)
@@ -125,7 +139,7 @@ func main() {
 			BaseURL:  *baseURL,
 			Handler:  srv,
 			Vault:    v,
-			TenantID: *tenant,
+			TenantID: tenantID,
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -149,6 +163,10 @@ func main() {
 		schema := fs.String("db-schema", "", "Optional SQL schema")
 		blobDir := fs.String("blob-dir", "", "Encrypted blob directory (empty uses memory)")
 		_ = fs.Parse(os.Args[2:])
+		mustNoExtraArgs(fs)
+		if strings.TrimSpace(*addr) == "" {
+			must(fmt.Errorf("--addr must not be empty"))
+		}
 		v := openVault(*dialect, *dsn, *prefix, *schema, *blobDir)
 		defer v.Close()
 		srv := api.NewServer(v)
@@ -161,6 +179,20 @@ func main() {
 	}
 }
 
+// resolveCLIDialect validates the --db-dialect flag before it can be silently
+// ignored. Previously a typo such as "postgress" fell through to the in-memory
+// store, so operators believed their records were persisted when they were not.
+func resolveCLIDialect(raw string) (dialect sqlstore.Dialect, memory bool, err error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "memory") {
+		return "", true, nil
+	}
+	d, err := sqlstore.NormalizeDialect(raw)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid --db-dialect %q: %w (supported: memory, sqlite, postgres, mysql, sqlserver, oracle)", raw, err)
+	}
+	return d, false, nil
+}
+
 func openVault(dialect, dsn, prefix, schema, blobDir string) *vault.ComplianceVault {
 	cfg := vault.Config{
 		TablePrefix: prefix,
@@ -168,8 +200,13 @@ func openVault(dialect, dsn, prefix, schema, blobDir string) *vault.ComplianceVa
 		BlobDir:     blobDir,
 		AutoMigrate: true,
 	}
-	if dialect != "memory" && dsn != "" {
-		cfg.Dialect = sqlstore.Dialect(dialect)
+	resolved, memory, err := resolveCLIDialect(dialect)
+	must(err)
+	if memory && strings.TrimSpace(dsn) != "" {
+		must(fmt.Errorf("--db-dsn %q is ignored with --db-dialect memory; remove it or choose a persistent dialect", dsn))
+	}
+	if !memory {
+		cfg.Dialect = resolved
 		cfg.DSN = dsn
 	}
 	v, err := vault.New(cfg)
@@ -180,6 +217,25 @@ func openVault(dialect, dsn, prefix, schema, blobDir string) *vault.ComplianceVa
 func printJSON(v any) {
 	b, _ := json.MarshalIndent(v, "", "  ")
 	fmt.Println(string(b))
+}
+
+// mustNoExtraArgs rejects stray positional arguments. Without this, a typo such
+// as `verify --tenant gck extra` is silently ignored and the operator may think
+// the extra value was used as a filter or tenant override.
+func mustNoExtraArgs(fs *flag.FlagSet) {
+	if fs.NArg() > 0 {
+		must(fmt.Errorf("unexpected argument(s): %s (run without arguments for usage)", strings.Join(fs.Args(), " ")))
+	}
+}
+
+// validateTenant rejects blank tenant IDs, which would otherwise collapse
+// every tenant's audit chain and compliance records into one shared namespace.
+func validateTenant(tenant string) string {
+	trimmed := strings.TrimSpace(tenant)
+	if trimmed == "" {
+		must(fmt.Errorf("--tenant must not be empty"))
+	}
+	return trimmed
 }
 
 func must(err error) {

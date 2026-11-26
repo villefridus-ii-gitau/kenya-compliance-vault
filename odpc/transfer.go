@@ -10,7 +10,19 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
+
+// transferMechanismAliases covers the short forms integrators commonly send
+// ("scc", "bcr", ...) and frequent spellings. Unknown mechanisms are still
+// recorded as blocked by EvaluateAndRecord, so they remain auditable.
+var transferMechanismAliases = map[string]string{
+	"scc": "standard_contractual_clauses", "standard contractual clauses": "standard_contractual_clauses",
+	"bcr": "binding_corporate_rules", "binding corporate rules": "binding_corporate_rules",
+	"adequacy": "adequate_safeguards", "safeguards": "adequate_safeguards", "adequate": "adequate_safeguards",
+	"explicit": "explicit_consent", "explicit consent": "explicit_consent",
+	"contract": "contract_necessity", "public": "public_interest", "legal": "legal_claims",
+}
 
 // ErrCrossBorderTransferBlocked is returned when a cross-border personal data
 // transfer violates Kenya DPA 2019 Sections 48–49.
@@ -52,6 +64,14 @@ func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTra
 	dest := strings.ToUpper(strings.TrimSpace(req.DestinationCountry))
 	if dest == "" {
 		return nil, fmt.Errorf("destination_country is required")
+	}
+	// Normalize known aliases; leave truly unknown values untouched so the
+	// existing §48 rejection path records and audits the blocked attempt.
+	if resolved, err := values.OneOfAliases("transfer mechanism", string(req.Mechanism), transferMechanismAliases,
+		string(store.MechanismDomestic), string(store.MechanismAdequateSafeguards), string(store.MechanismSCC),
+		string(store.MechanismBCR), string(store.MechanismExplicitConsent), string(store.MechanismContractNecessity),
+		string(store.MechanismPublicInterest), string(store.MechanismLegalClaims)); err == nil {
+		req.Mechanism = store.TransferMechanism(resolved)
 	}
 
 	tr := &store.CrossBorderTransfer{

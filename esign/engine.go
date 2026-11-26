@@ -5,6 +5,7 @@
 package esign
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
 	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
 )
 
 var (
@@ -40,6 +42,25 @@ var ExcludedDocumentTypes = map[string]bool{
 	"cheque":                true,
 	"document_of_title":     true,
 	"title_deed":            true,
+	"last_will":             true,
+	"will_and_codicil":      true,
+	"land_title":            true,
+	"title":                 true,
+	"title_deeds":           true,
+	"negotiable":            true,
+	"cheques":               true,
+	"bills_of_exchange":     true,
+}
+
+// excludedDocumentAliases folds extra colloquial spellings onto the canonical
+// exclusion keys above so a caller cannot evade KICA §83B by rephrasing the type.
+var excludedDocumentAliases = map[string]string{
+	"last_will_and_testament": "last_will",
+	"testament":               "will",
+	"deed":                    "document_of_title",
+	"property_title":          "document_of_title",
+	"promissory":              "promissory_note",
+	"cheque_instrument":       "cheque",
 }
 
 var validFieldTypes = map[store.FieldType]bool{
@@ -51,6 +72,44 @@ var validFieldTypes = map[store.FieldType]bool{
 	store.FieldCheckbox:  true,
 	store.FieldDropdown:  true,
 	store.FieldRadio:     true,
+}
+
+// Accepted spellings for caller-supplied e-signature settings. Normalizing them
+// (rather than comparing raw strings) stops a "OTP " or "Sequential" typo from
+// silently disabling KICA §83P sole-control or sequential-order checks.
+var (
+	routingAliases = map[string]string{
+		"seq": string(store.RoutingSequential), "s": string(store.RoutingSequential),
+		"p": string(store.RoutingParallel), "concurrent": string(store.RoutingParallel),
+	}
+	verificationAliases = map[string]string{
+		"one_time_password": "otp", "sms": "otp", "code": "otp",
+		"password": "pin", "personal_identification_number": "pin",
+		"biometric_verification": "biometric", "email_link": "link",
+	}
+	fieldTypeAliases = map[string]string{
+		"sig": string(store.FieldSignature), "sign": string(store.FieldSignature),
+		"init": string(store.FieldInitials), "initial": string(store.FieldInitials),
+		"check": string(store.FieldCheckbox), "select": string(store.FieldDropdown),
+		"numeric": string(store.FieldNumber), "radio_button": string(store.FieldRadio),
+	}
+
+	allowedFieldTypes = func() []string {
+		out := make([]string, 0, len(validFieldTypes))
+		for t := range validFieldTypes {
+			out = append(out, string(t))
+		}
+		sort.Strings(out)
+		return out
+	}()
+)
+
+func validFieldType(v store.FieldType) (store.FieldType, error) {
+	resolved, err := values.OneOfAliases("field type", string(v), fieldTypeAliases, allowedFieldTypes...)
+	if err != nil {
+		return "", err
+	}
+	return store.FieldType(resolved), nil
 }
 
 // CreateEnvelopeRequest configures a new signing envelope (up to 10 signers, SignuDoc-compatible fields).
@@ -99,11 +158,27 @@ type Engine struct {
 // NewEngine creates an e-signature Engine with the provided Ed25519 signing keys.
 // If privKey is nil, a fresh Ed25519 key pair is generated automatically.
 func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (*Engine, error) {
-	if priv == nil {
+	if st == nil || blobs == nil {
+		return nil, fmt.Errorf("esign.Engine requires a store and a blob store")
+	}
+	if len(priv) == 0 {
+		if len(pub) != 0 {
+			return nil, fmt.Errorf("%w: public key supplied without private key", crypto.ErrInvalidSigningKey)
+		}
 		var err error
 		pub, priv, err = crypto.GenerateSigningKeyPair()
 		if err != nil {
 			return nil, err
+		}
+	} else {
+		if len(priv) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("%w: private key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(priv), ed25519.PrivateKeySize)
+		}
+		derived := priv.Public().(ed25519.PublicKey)
+		if len(pub) == 0 {
+			pub = derived
+		} else if len(pub) != ed25519.PublicKeySize || !bytes.Equal(pub, derived) {
+			return nil, fmt.Errorf("%w: public key does not match private key", crypto.ErrInvalidSigningKey)
 		}
 	}
 	if keyID == "" {
@@ -122,7 +197,12 @@ func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID
 // CreateEnvelope validates KICA §83B exclusions, signer limits (1–10), and field
 // definitions, then saves a draft Envelope bound to the vaulted Document's SHA-256.
 func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) (*store.Envelope, error) {
-	docType := strings.ToLower(strings.TrimSpace(req.DocumentType))
+	// Canonicalize before checking the KICA §83B exclusion list: "Will Codicil",
+	// "WILL-CODICIL" and "will   codicil" are all the same excluded document.
+	docType := values.Canonical(req.DocumentType)
+	if excludedAlias, ok := excludedDocumentAliases[docType]; ok {
+		docType = excludedAlias
+	}
 	if ExcludedDocumentTypes[docType] {
 		return nil, fmt.Errorf("%w: %q", ErrKICAExcludedDocument, req.DocumentType)
 	}
@@ -144,9 +224,16 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	mode := req.RoutingMode
 	if mode == "" {
 		mode = store.RoutingSequential
+	} else {
+		resolved, err := values.OneOfAliases("routing_mode", string(mode), routingAliases,
+			string(store.RoutingSequential), string(store.RoutingParallel))
+		if err != nil {
+			return nil, err
+		}
+		mode = store.RoutingMode(resolved)
 	}
-	if mode != store.RoutingSequential && mode != store.RoutingParallel {
-		return nil, fmt.Errorf("invalid routing_mode %q", mode)
+	if req.ExpiresDays < 0 {
+		return nil, fmt.Errorf("expires_days must not be negative (got %d)", req.ExpiresDays)
 	}
 
 	signers := make([]store.Signer, len(req.Signers))
@@ -154,6 +241,9 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	for i, s := range req.Signers {
 		if strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.Email) == "" {
 			return nil, fmt.Errorf("signer[%d] requires name and email", i)
+		}
+		if !looksLikeEmail(s.Email) {
+			return nil, fmt.Errorf("signer[%d] has an invalid email %q", i, s.Email)
 		}
 		if s.ID == "" {
 			s.ID = fmt.Sprintf("sig_%d", i+1)
@@ -167,6 +257,12 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 		}
 		if s.VerificationMethod == "" {
 			s.VerificationMethod = "link"
+		} else {
+			resolved, err := values.OneOfAliases("verification_method", s.VerificationMethod, verificationAliases, "link", "otp", "pin", "biometric")
+			if err != nil {
+				return nil, fmt.Errorf("signer[%d]: %w", i, err)
+			}
+			s.VerificationMethod = resolved
 		}
 		s.Status = store.SignerPending
 		signers[i] = s
@@ -175,9 +271,11 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 
 	fields := make([]store.SignatureField, len(req.Fields))
 	for i, f := range req.Fields {
-		if !validFieldTypes[f.Type] {
-			return nil, fmt.Errorf("unsupported SignuDoc field type %q", f.Type)
+		fieldType, err := validFieldType(f.Type)
+		if err != nil {
+			return nil, fmt.Errorf("field[%d]: %w", i, err)
 		}
+		f.Type = fieldType
 		if !signerIDs[f.SignerID] {
 			return nil, fmt.Errorf("field %q references unknown signer_id %q", f.ID, f.SignerID)
 		}
@@ -224,6 +322,19 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	return env, nil
 }
 
+// looksLikeEmail performs a deliberately permissive syntax check. Full RFC 5322
+// parsing is neither necessary nor desirable here; the goal is to catch a
+// missing '@' or domain typo before a signing invitation is irrevocably sent.
+func looksLikeEmail(s string) bool {
+	s = strings.TrimSpace(s)
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at != strings.LastIndexByte(s, '@') || at == len(s)-1 {
+		return false
+	}
+	domain := s[at+1:]
+	return strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
+}
+
 // SendEnvelope issues unique cryptographic signing tokens and activates initial signers.
 func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID string) (*SendResult, error) {
 	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
@@ -232,6 +343,11 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 	}
 	if env.Status != store.EnvelopeDraft {
 		return nil, fmt.Errorf("envelope %q cannot be sent from status %q", envelopeID, env.Status)
+	}
+	// A record written by an older version (or imported from an external
+	// provider) can contain no signers. Indexing Signers[0] would panic here.
+	if len(env.Signers) == 0 {
+		return nil, fmt.Errorf("envelope %q has no signers and cannot be sent", envelopeID)
 	}
 
 	tokens := make(map[string]string, len(env.Signers))

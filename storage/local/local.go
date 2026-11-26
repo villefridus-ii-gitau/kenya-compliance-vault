@@ -93,6 +93,9 @@ func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int
 	if err != nil {
 		return "", 0, err
 	}
+	if int64(len(data)) > storage.MaxBlobBytes {
+		return "", 0, fmt.Errorf("%w: %d bytes (maximum %d)", storage.ErrBlobTooLarge, len(data), storage.MaxBlobBytes)
+	}
 	if err := s.root.MkdirAll(filepath.Dir(rel), 0o700); err != nil {
 		return "", 0, err
 	}
