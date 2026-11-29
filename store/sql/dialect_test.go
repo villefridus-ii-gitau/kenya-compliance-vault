@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 func TestNormalizeDialectAcceptsAliasesAndTypos(t *testing.T) {

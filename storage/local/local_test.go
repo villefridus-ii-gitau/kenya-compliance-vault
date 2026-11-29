@@ -8,11 +8,11 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/local"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/local"
 )
 
-func TestMissingSidecarFailsClosed(t *testing.T) {
+func TestCorruptDigestFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	bs, err := local.NewBlobStore(dir, nil)
@@ -23,7 +23,15 @@ func TestMissingSidecarFailsClosed(t *testing.T) {
 	if _, _, err := bs.Put(ctx, "tenant/doc.pdf", []byte("sensitive")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, "tenant", "doc.pdf.sha256")); err != nil {
+	// The digest is embedded in the blob header. Corrupt one digest character
+	// and the read must fail closed.
+	path := filepath.Join(dir, "tenant", "doc.pdf")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len("KCVB\x00\x01")+5] ^= 0x01
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bs.Get(ctx, "tenant/doc.pdf"); !errors.Is(err, storage.ErrBlobTampered) {

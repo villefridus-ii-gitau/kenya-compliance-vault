@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 var routeCategoryAliases = map[string]string{

@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 func misuseServices() (*ConsentService, *DSARService, *BreachService, *TransferService, *RetentionService, store.Store) {

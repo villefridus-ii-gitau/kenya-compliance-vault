@@ -8,7 +8,11 @@
 //   - Run over NoSQL document stores (MongoDB, Redis, DynamoDB, or in-memory)
 package store
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"time"
+)
 
 // DataClassification tracks Kenya DPA sensitivity levels for vaulted documents.
 type DataClassification string
@@ -22,6 +26,7 @@ const (
 
 // Document records metadata for an encrypted file stored in BlobStore.
 type Document struct {
+	Revision          uint64             `json:"revision,omitempty"`
 	ID                string             `json:"id"`
 	TenantID          string             `json:"tenant_id"`
 	OwnerID           string             `json:"owner_id"`
@@ -37,9 +42,18 @@ type Document struct {
 	RetainUntil       *time.Time         `json:"retain_until,omitempty"`
 	LegalHold         bool               `json:"legal_hold"`
 	LegalHoldReason   string             `json:"legal_hold_reason,omitempty"`
+	DisposalPending   bool               `json:"disposal_pending,omitempty"`
 	DisposedAt        *time.Time         `json:"disposed_at,omitempty"`
 	CreatedAt         time.Time          `json:"created_at"`
 	Metadata          map[string]any     `json:"metadata,omitempty"`
+}
+
+// UnmarshalJSON preserves exact numeric metadata across document state changes.
+func (d *Document) UnmarshalJSON(raw []byte) error {
+	type document Document
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode((*document)(d))
 }
 
 // RoutingMode controls whether signers execute sequentially or in parallel.
@@ -126,6 +140,7 @@ type SignatureField struct {
 
 // CryptographicSeal provides tamper-evident KICA Section 83P proof on a completed envelope.
 type CryptographicSeal struct {
+	Version        int       `json:"version,omitempty"`
 	Algorithm      string    `json:"algorithm"`
 	KeyID          string    `json:"key_id"`
 	PublicKeyB64   string    `json:"public_key_b64"`
@@ -139,6 +154,7 @@ type CryptographicSeal struct {
 
 // Envelope manages a multi-signer document agreement workflow.
 type Envelope struct {
+	Revision         uint64             `json:"revision,omitempty"`
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`
 	DocumentID       string             `json:"document_id"`
@@ -157,6 +173,14 @@ type Envelope struct {
 	CreatedAt        time.Time          `json:"created_at"`
 	CompletedAt      *time.Time         `json:"completed_at,omitempty"`
 	Metadata         map[string]any     `json:"metadata,omitempty"`
+}
+
+// UnmarshalJSON preserves exact numeric field values for seal verification.
+func (e *Envelope) UnmarshalJSON(raw []byte) error {
+	type envelope Envelope
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	return d.Decode((*envelope)(e))
 }
 
 // ConsentStatus tracks the active/withdrawn/expired state of a consent record.
@@ -314,6 +338,7 @@ type ComplianceLicense struct {
 
 // AuditEntry is a single hash-chained, PII-redacted record in the immutable audit log.
 type AuditEntry struct {
+	HashVersion     int            `json:"hash_version,omitempty"`
 	Sequence        int64          `json:"sequence"`
 	ID              string         `json:"id"`
 	TenantID        string         `json:"tenant_id"`
@@ -328,4 +353,12 @@ type AuditEntry struct {
 	PrevHash        string         `json:"prev_hash"`
 	EntryHash       string         `json:"entry_hash"`
 	RedactedDetails map[string]any `json:"redacted_details,omitempty"`
+}
+
+// UnmarshalJSON preserves exact numeric details for audit verification.
+func (e *AuditEntry) UnmarshalJSON(raw []byte) error {
+	type entry AuditEntry
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	return d.Decode((*entry)(e))
 }

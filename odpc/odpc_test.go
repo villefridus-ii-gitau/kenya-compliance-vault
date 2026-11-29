@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/memory"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
 )
 
 func TestODPCDPA2019Workflows(t *testing.T) {

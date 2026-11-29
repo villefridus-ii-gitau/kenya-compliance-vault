@@ -3,7 +3,7 @@
 // Importing this package registers the PostgreSQL, MySQL and SQLite drivers, so
 // the most common use needs no other packages:
 //
-//	import cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+//	import cv "github.com/mwangigitau/kenya-compliance-vault"
 //
 //	v, err := cv.NewMemoryVault()
 //	doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
@@ -22,18 +22,18 @@ import (
 	"database/sql"
 	"net/http"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/api"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/redaction"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers" // register postgres/mysql/sqlite drivers
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/verify"
+	"github.com/mwangigitau/kenya-compliance-vault/api"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
+	"github.com/mwangigitau/kenya-compliance-vault/redaction"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers" // register postgres/mysql/sqlite drivers
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/verify"
 )
 
 // Core types. All are aliases of the concrete implementations, so values can

@@ -9,15 +9,17 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // supportedWebhookEvents are the SignuDoc events this adapter knows how to
@@ -35,6 +37,9 @@ var (
 // maxSignuDocResponseBytes bounds responses from an external SignuDoc instance
 // so a misbehaving or compromised peer cannot exhaust vault memory.
 const maxSignuDocResponseBytes = 1 << 20
+
+// MaxWebhookBytes bounds SignuDoc event payloads before HMAC verification.
+const MaxWebhookBytes int64 = 1 << 20
 
 // SignuDocConfig configures integration with a self-hosted NYLLON-SOFTWARE/SignuDoc instance.
 type SignuDocConfig struct {
@@ -69,7 +74,12 @@ func NewSignuDocClient(cfg SignuDocConfig, st store.Store, aud *audit.Logger) *S
 	}
 	return &SignuDocClient{
 		cfg:        cfg,
-		httpClient: &http.Client{Timeout: cfg.Timeout},
+		httpClient: &http.Client{
+			Timeout: cfg.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		store:      st,
 		audit:      aud,
 	}
@@ -106,35 +116,61 @@ func (c *SignuDocClient) SendToSignuDoc(
 		return nil, fmt.Errorf("SignuDoc BaseURL is required")
 	}
 	parsedURL, err := url.Parse(c.cfg.BaseURL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || strings.TrimSpace(parsedURL.Host) == "" {
-		return nil, fmt.Errorf("SignuDoc BaseURL %q must be an absolute http:// or https:// URL", c.cfg.BaseURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" ||
+		parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
+		return nil, fmt.Errorf("SignuDoc BaseURL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+	}
+	if parsedURL.Scheme == "http" && parsedURL.Hostname() != "localhost" && !net.ParseIP(parsedURL.Hostname()).IsLoopback() {
+		return nil, fmt.Errorf("SignuDoc BaseURL requires HTTPS outside loopback")
+	}
+	if doc.TenantID != tenantID || doc.DisposedAt != nil || doc.DisposalPending {
+		return nil, store.ErrNotFound
+	}
+	if int64(len(pdfBytes)) > storage.MaxBlobBytes {
+		return nil, storage.ErrBlobTooLarge
+	}
+	if len(pdfBytes) == 0 || !crypto.HashEqual(doc.SHA256, crypto.SHA256Hex(pdfBytes)) {
+		return nil, storage.ErrBlobTampered
+	}
+	if strings.ContainsAny(doc.FileName, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid SignuDoc attachment filename")
 	}
 
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	fw, err := mw.CreateFormFile("file", doc.FileName)
+	var frame bytes.Buffer
+	mw := multipart.NewWriter(&frame)
+	_, err = mw.CreateFormFile("file", doc.FileName)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := fw.Write(pdfBytes); err != nil {
-		return nil, err
-	}
-	metaBytes, _ := json.Marshal(map[string]any{
+	fileStart := frame.Len()
+	metaBytes, err := json.Marshal(map[string]any{
 		"title":   title,
 		"signers": signers,
 		"fields":  fields,
 	})
-	_ = mw.WriteField("metadata", string(metaBytes))
-	_ = mw.Close()
-
-	idemKey, _ := crypto.RandomToken(16)
-	endpoint := strings.TrimRight(c.cfg.BaseURL, "/") + "/api/v1/envelopes"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return nil, err
+	}
+	if err := mw.WriteField("metadata", string(metaBytes)); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+	raw := frame.Bytes()
+	body := io.MultiReader(bytes.NewReader(raw[:fileStart]), bytes.NewReader(pdfBytes), bytes.NewReader(raw[fileStart:]))
+	idemKey, err := crypto.RandomToken(16)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := parsedURL.JoinPath("api", "v1", "envelopes")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Idempotency-Key", idemKey)
+	req.ContentLength = int64(len(raw)) + int64(len(pdfBytes))
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
@@ -144,6 +180,9 @@ func (c *SignuDocClient) SendToSignuDoc(
 		return nil, fmt.Errorf("calling SignuDoc API: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("SignuDoc API HTTP %d", resp.StatusCode)
+	}
 	respRaw, err := io.ReadAll(io.LimitReader(resp.Body, maxSignuDocResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading SignuDoc API response: %w", err)
@@ -151,18 +190,19 @@ func (c *SignuDocClient) SendToSignuDoc(
 	if len(respRaw) > maxSignuDocResponseBytes {
 		return nil, fmt.Errorf("SignuDoc API response exceeds %d bytes", maxSignuDocResponseBytes)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("SignuDoc API HTTP %d: %s", resp.StatusCode, string(respRaw))
+	var parsed struct {
+		ID         string `json:"id"`
+		EnvelopeID string `json:"envelope_id"`
 	}
-
-	var parsed map[string]any
-	_ = json.Unmarshal(respRaw, &parsed)
-	extID, _ := parsed["id"].(string)
-	if extID == "" {
-		extID, _ = parsed["envelope_id"].(string)
+	if err := json.Unmarshal(respRaw, &parsed); err != nil {
+		return nil, fmt.Errorf("invalid SignuDoc API response")
 	}
+	extID := strings.TrimSpace(parsed.ID)
 	if extID == "" {
-		extID = crypto.RandomID("sd")
+		extID = strings.TrimSpace(parsed.EnvelopeID)
+	}
+	if extID == "" || len(extID) > 128 {
+		return nil, fmt.Errorf("SignuDoc API response is missing a valid envelope ID")
 	}
 
 	env := &store.Envelope{
@@ -185,7 +225,7 @@ func (c *SignuDocClient) SendToSignuDoc(
 		return nil, err
 	}
 	if c.audit != nil {
-		_, _ = c.audit.Record(ctx, audit.Event{
+		c.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: tenantID, ActorID: createdBy, Action: "signudoc.envelope.dispatched",
 			ResourceType: "envelope", ResourceID: env.ID,
 			Details: map[string]any{"external_id": extID},
@@ -203,6 +243,9 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 	// Fail closed: an unsigned webhook must never be able to mutate envelope state.
 	if c.cfg.WebhookSecret == "" {
 		return nil, ErrWebhookNotConfigured
+	}
+	if int64(len(body)) > MaxWebhookBytes {
+		return nil, fmt.Errorf("SignuDoc webhook payload is too large")
 	}
 	if !crypto.VerifyWebhookHMAC(c.cfg.WebhookSecret, body, signatureHeader) {
 		return nil, ErrInvalidWebhookSignature
@@ -224,12 +267,21 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 	if err != nil {
 		return nil, err
 	}
+	if env.ExternalProvider != "signudoc" {
+		return nil, store.ErrNotFound
+	}
+	switch env.Status {
+	case store.EnvelopeCompleted, store.EnvelopeDeclined, store.EnvelopeVoided, store.EnvelopeExpired:
+		return env, nil
+	}
 
 	now := time.Now().UTC()
 	switch ev.Event {
 	case "envelope.viewed":
 		if env.Status == store.EnvelopeSent {
 			env.Status = store.EnvelopeInProgress
+		} else {
+			return env, nil
 		}
 	case "signer.signed":
 		if strings.TrimSpace(ev.SignerID) == "" {
@@ -238,6 +290,9 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 		found := false
 		for i := range env.Signers {
 			if env.Signers[i].ID == ev.SignerID {
+				if env.Signers[i].Status == store.SignerSigned {
+					return env, nil
+				}
 				found = true
 				env.Signers[i].Status = store.SignerSigned
 				env.Signers[i].SignedAt = &now
@@ -254,11 +309,11 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 		env.Status = store.EnvelopeDeclined
 	}
 
-	if err := c.store.SaveEnvelope(ctx, env); err != nil {
+	if err := store.UpdateEnvelope(ctx, c.store, env); err != nil {
 		return nil, err
 	}
 	if c.audit != nil {
-		_, _ = c.audit.Record(ctx, audit.Event{
+		c.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: env.TenantID, ActorID: "signudoc-webhook", Action: "signudoc.webhook." + ev.Event,
 			ResourceType: "envelope", ResourceID: env.ID,
 			Details: map[string]any{"external_id": ev.EnvelopeID, "signer_id": ev.SignerID},

@@ -99,8 +99,11 @@ func TestCLIWorkflow(t *testing.T) {
 		t.Fatalf("unexpected migrate output: %s", migOut)
 	}
 
-	// 3. verify on SQLite (runs HTTP + DB compliance suite in-process)
-	verOut, err := exec.Command(bin, "verify", "--db-dialect", "sqlite", "--db-dsn", dbPath, "--blob-dir", blobDir, "--tenant", "cli-test").CombinedOutput()
+	// 3. verify on SQLite (runs HTTP + DB compliance suite in-process).
+	// Persistent blobs now require a stable AES key from the environment.
+	verifyCmd := exec.Command(bin, "verify", "--db-dialect", "sqlite", "--db-dsn", dbPath, "--blob-dir", blobDir, "--tenant", "cli-test")
+	verifyCmd.Env = append(os.Environ(), "KCV_ENCRYPTION_KEY_HEX="+strings.Repeat("11", 32))
+	verOut, err := verifyCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("verify failed: %v\n%s", err, verOut)
 	}

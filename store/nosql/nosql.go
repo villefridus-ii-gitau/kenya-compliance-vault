@@ -3,13 +3,14 @@
 package nosql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"sync"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 // CollectionStore abstracts any document/key-value backend storing JSON documents.
@@ -20,25 +21,90 @@ type CollectionStore interface {
 	Close() error
 }
 
+// AtomicCollectionStore supports conditional updates required by multiple writers.
+type AtomicCollectionStore interface {
+	CollectionStore
+	// CompareAndSwap replaces the document only when its stored bytes equal old.
+	CompareAndSwap(ctx context.Context, collection, id string, old, updated []byte) (bool, error)
+}
+
 // MemoryCollectionStore is a thread-safe in-memory CollectionStore for tests and lightweight embeds.
 type MemoryCollectionStore struct {
-	mu   sync.RWMutex
-	cols map[string]map[string][]byte
+	mu         sync.RWMutex
+	cols       map[string]map[string][]byte
+	auditHeads map[string]auditHead
+}
+
+type auditHead struct {
+	sequence int64
+	data     []byte
 }
 
 // NewMemoryCollectionStore initializes an empty MemoryCollectionStore.
 func NewMemoryCollectionStore() *MemoryCollectionStore {
-	return &MemoryCollectionStore{cols: make(map[string]map[string][]byte)}
+	return &MemoryCollectionStore{
+		cols:       make(map[string]map[string][]byte),
+		auditHeads: make(map[string]auditHead),
+	}
 }
 
 func (m *MemoryCollectionStore) Upsert(_ context.Context, collection, id string, doc []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.upsert(collection, id, append([]byte(nil), doc...))
+	return nil
+}
+
+func (m *MemoryCollectionStore) upsert(collection, id string, doc []byte) {
 	if _, ok := m.cols[collection]; !ok {
 		m.cols[collection] = make(map[string][]byte)
 	}
-	m.cols[collection][id] = append([]byte(nil), doc...)
+	m.cols[collection][id] = doc
+}
+
+func (m *MemoryCollectionStore) CompareAndSwap(ctx context.Context, collection, id string, old, updated []byte) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	raw, ok := m.cols[collection][id]
+	if !ok || !bytes.Equal(raw, old) {
+		return false, nil
+	}
+	m.cols[collection][id] = bytes.Clone(updated)
+	return true, nil
+}
+
+func (m *MemoryCollectionStore) appendAudit(ctx context.Context, id string, entry *store.AuditEntry, raw []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if head, ok := m.auditHeads[entry.TenantID]; ok && entry.Sequence <= head.sequence {
+		return store.ErrConflict
+	}
+	m.upsert("audit_log", id, raw)
+	m.auditHeads[entry.TenantID] = auditHead{sequence: entry.Sequence, data: raw}
 	return nil
+}
+
+func (m *MemoryCollectionStore) latestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	head, ok := m.auditHeads[tenantID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	var result store.AuditEntry
+	if err := json.Unmarshal(head.data, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 func (m *MemoryCollectionStore) Get(_ context.Context, collection, id string) ([]byte, error) {
@@ -163,7 +229,7 @@ func applyWindow[T any](items []*T, f store.Filter) []*T {
 		return []*T{}
 	}
 	end := len(items)
-	if f.Limit > 0 && start+f.Limit < end {
+	if f.Limit > 0 && f.Limit < end-start {
 		end = start + f.Limit
 	}
 	return items[start:end]
@@ -171,6 +237,9 @@ func applyWindow[T any](items []*T, f store.Filter) []*T {
 
 func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
 	return putDoc(ctx, s.colStore, "documents", doc.ID, doc)
+}
+func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
+	return s.replaceVersioned(ctx, "documents", doc.ID, doc.TenantID, doc.Revision, doc)
 }
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
 	doc, err := getDoc[store.Document](ctx, s.colStore, "documents", id)
@@ -205,6 +274,43 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Doc
 
 func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
 	return putDoc(ctx, s.colStore, "envelopes", env.ID, env)
+}
+
+func (s *Store) UpdateEnvelope(ctx context.Context, env *store.Envelope) error {
+	return s.replaceVersioned(ctx, "envelopes", env.ID, env.TenantID, env.Revision, env)
+}
+
+func (s *Store) replaceVersioned(ctx context.Context, collection, id, tenantID string, revision uint64, updated any) error {
+	raw, err := s.colStore.Get(ctx, collection, id)
+	if err != nil {
+		return err
+	}
+	var current struct {
+		TenantID string `json:"tenant_id"`
+		Revision uint64
+	}
+	if err := json.Unmarshal(raw, &current); err != nil {
+		return err
+	}
+	if current.TenantID != tenantID {
+		return store.ErrNotFound
+	}
+	if revision == 0 || current.Revision != revision-1 {
+		return store.ErrConflict
+	}
+	payload, err := json.Marshal(updated)
+	if err != nil {
+		return err
+	}
+	cs, ok := s.colStore.(AtomicCollectionStore)
+	if !ok {
+		return s.colStore.Upsert(ctx, collection, id, payload)
+	}
+	swapped, err := cs.CompareAndSwap(ctx, collection, id, raw, payload)
+	if err == nil && !swapped {
+		return store.ErrConflict
+	}
+	return err
 }
 func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.Envelope, error) {
 	env, err := getDoc[store.Envelope](ctx, s.colStore, "envelopes", id)
@@ -423,17 +529,29 @@ func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.Comp
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
 	key := fmt.Sprintf("%020d_%s", entry.Sequence, entry.ID)
+	if mem, ok := s.colStore.(*MemoryCollectionStore); ok {
+		raw, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		return mem.appendAudit(ctx, key, entry, raw)
+	}
 	return putDoc(ctx, s.colStore, "audit_log", key, entry)
 }
 func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if mem, ok := s.colStore.(*MemoryCollectionStore); ok {
+		return mem.latestAudit(ctx, tenantID)
+	}
 	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err
 	}
-	if len(list) == 0 {
-		return nil, store.ErrNotFound
+	for i := len(list) - 1; i >= 0; i-- {
+		if list[i].TenantID == tenantID {
+			return list[i], nil
+		}
 	}
-	return list[len(list)-1], nil
+	return nil, store.ErrNotFound
 }
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
 	all, err := listDocs[store.AuditEntry](ctx, s.colStore, "audit_log")

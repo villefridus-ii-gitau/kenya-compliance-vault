@@ -12,9 +12,9 @@ import (
 	"log"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
-	sdk "github.com/kenya-compliance-vault/kenya-compliance-vault/sdk/go"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
+	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 func main() {

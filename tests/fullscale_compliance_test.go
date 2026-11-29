@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"fmt"
@@ -11,15 +12,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/api"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/verify"
+	"github.com/mwangigitau/kenya-compliance-vault/api"
+	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/verify"
 )
 
 func TestFullScaleMultiDatabaseKenyaComplianceVault(t *testing.T) {
@@ -67,6 +68,7 @@ func TestFullScaleMultiDatabaseKenyaComplianceVault(t *testing.T) {
 		AuditDBDSN:     auditDBPath,
 		AutoMigrate:    true,
 		BlobDir:        blobDir,
+		EncryptionKey:  bytes.Repeat([]byte{0x11}, 32),
 	})
 	if err != nil {
 		t.Fatal(err)

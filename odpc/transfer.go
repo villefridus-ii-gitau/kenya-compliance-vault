@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // transferMechanismAliases covers the short forms integrators commonly send
@@ -121,7 +121,7 @@ func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTra
 		if !tr.Approved {
 			outcome = "blocked"
 		}
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: req.TenantID, ActorID: req.ActorID, Action: "odpc.transfer.evaluated",
 			ResourceType: "transfer", ResourceID: tr.ID, Outcome: outcome,
 			Details: map[string]any{"destination": tr.DestinationCountry, "mechanism": tr.Mechanism, "sensitive": tr.SensitiveData, "reason": tr.RejectionReason},

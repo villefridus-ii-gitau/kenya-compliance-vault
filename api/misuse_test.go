@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
 )
 
 func newTestVault() (*vault.ComplianceVault, error) {

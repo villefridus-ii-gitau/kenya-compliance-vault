@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/memory"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
 )
 
 func newMisuseEngine(t *testing.T) (*Engine, store.Store) {
@@ -21,7 +21,8 @@ func newMisuseEngine(t *testing.T) (*Engine, store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := NewEngine(st, blobs, audit.NewLogger(st), "", nil, nil)
+	eng, err := NewEngineWithVerifier(st, blobs, audit.NewLogger(st), "", nil, nil,
+		func(context.Context, SignerChallenge, string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,8 @@ func TestWebhookRejectsUnknownEventsAndSigners(t *testing.T) {
 	client := NewSignuDocClient(SignuDocConfig{WebhookSecret: secret}, st, audit.NewLogger(st))
 	if err := st.SaveEnvelope(ctx, &store.Envelope{
 		ID: "env1", TenantID: "gck", ExternalID: "sd1", Status: store.EnvelopeSent,
-		Signers: []store.Signer{{ID: "s1", Name: "A", Email: "a@example.ke"}},
+		ExternalProvider: "signudoc",
+		Signers:          []store.Signer{{ID: "s1", Name: "A", Email: "a@example.ke"}},
 	}); err != nil {
 		t.Fatal(err)
 	}

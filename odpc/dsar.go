@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // dsarRightAliases accepts common spellings of statutory DPA rights so a
@@ -85,7 +85,7 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 		if actor == "" {
 			actor = req.SubjectID
 		}
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: req.TenantID, ActorID: actor, Action: "odpc.dsar.submitted",
 			ResourceType: "dsar", ResourceID: rec.ID,
 			Details: map[string]any{"right_type": req.RightType, "due_at": rec.DueAt},
@@ -109,7 +109,7 @@ func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: tenantID, ActorID: actorID, Action: "odpc.dsar.completed",
 			ResourceType: "dsar", ResourceID: rec.ID,
 			Details: map[string]any{"right_type": rec.RightType},
@@ -135,7 +135,7 @@ func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID 
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: tenantID, ActorID: actorID, Action: "odpc.dsar.rejected",
 			ResourceType: "dsar", ResourceID: rec.ID,
 			Details: map[string]any{"reason": reason},

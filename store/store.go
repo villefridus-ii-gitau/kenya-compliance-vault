@@ -8,6 +8,79 @@ import (
 // ErrNotFound is returned when a requested compliance record does not exist.
 var ErrNotFound = errors.New("record not found")
 
+// ErrConflict indicates that a conditional write lost a concurrent update.
+var ErrConflict = errors.New("concurrent store update")
+
+// EnvelopeUpdater is implemented by stores that can atomically reject stale envelope writes.
+// The stored revision must match env.Revision-1. A conflict returns ErrConflict.
+type EnvelopeUpdater interface {
+	UpdateEnvelope(ctx context.Context, env *Envelope) error
+}
+
+// UpdateEnvelope advances an envelope revision and uses a conditional write where
+// supported. Stores without EnvelopeUpdater require a single writer.
+func UpdateEnvelope(ctx context.Context, st Store, env *Envelope) error {
+	next := *env
+	next.Revision++
+	var err error
+	if updater, ok := st.(EnvelopeUpdater); ok {
+		err = updater.UpdateEnvelope(ctx, &next)
+	} else {
+		err = st.SaveEnvelope(ctx, &next)
+	}
+	if err == nil {
+		env.Revision = next.Revision
+	}
+	return err
+}
+
+// DocumentUpdater atomically rejects stale document metadata writes.
+// The stored revision must match doc.Revision-1. A conflict returns ErrConflict.
+type DocumentUpdater interface {
+	UpdateDocument(ctx context.Context, doc *Document) error
+}
+
+// UpdateDocument advances a document revision and uses a conditional write where
+// supported. Stores without DocumentUpdater require a single writer.
+func UpdateDocument(ctx context.Context, st Store, doc *Document) error {
+	next := *doc
+	next.Revision++
+	var err error
+	if updater, ok := st.(DocumentUpdater); ok {
+		err = updater.UpdateDocument(ctx, &next)
+	} else {
+		err = st.SaveDocument(ctx, &next)
+	}
+	if err == nil {
+		doc.Revision = next.Revision
+	}
+	return err
+}
+
+// AuditWalker streams a single tenant's audit entries in sequence order.
+type AuditWalker interface {
+	WalkAudit(ctx context.Context, tenantID string, visit func(*AuditEntry) error) error
+}
+
+// WalkAudit uses a streaming store when available.
+func WalkAudit(ctx context.Context, st Store, tenantID string, visit func(*AuditEntry) error) error {
+	if walker, ok := st.(AuditWalker); ok {
+		return walker.WalkAudit(ctx, tenantID, visit)
+	}
+	entries, err := st.ListAudit(ctx, Filter{TenantID: tenantID})
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.TenantID == tenantID {
+			if err := visit(entry); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ErrNotConfigured is returned by a Store that was built with a nil backend.
 // Constructors keep working instead of panicking later on the first call, so a
 // misconfigured application fails with a readable error.
@@ -64,7 +137,9 @@ type Store interface {
 	SaveLicense(ctx context.Context, lic *ComplianceLicense) error
 	ListLicenses(ctx context.Context, f Filter) ([]*ComplianceLicense, error)
 
+	// AppendAudit should return ErrConflict for a duplicate tenant/sequence.
 	AppendAudit(ctx context.Context, entry *AuditEntry) error
+	// GetLatestAudit returns the head for the exact tenant, including the legacy empty tenant.
 	GetLatestAudit(ctx context.Context, tenantID string) (*AuditEntry, error)
 	ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error)
 }
@@ -196,6 +271,12 @@ func (s *SplitStore) Close() error {
 func (s *SplitStore) SaveDocument(ctx context.Context, doc *Document) error {
 	return s.Primary.SaveDocument(ctx, doc)
 }
+func (s *SplitStore) UpdateDocument(ctx context.Context, doc *Document) error {
+	if updater, ok := s.Primary.(DocumentUpdater); ok {
+		return updater.UpdateDocument(ctx, doc)
+	}
+	return s.Primary.SaveDocument(ctx, doc)
+}
 func (s *SplitStore) GetDocument(ctx context.Context, tenantID, id string) (*Document, error) {
 	return s.Primary.GetDocument(ctx, tenantID, id)
 }
@@ -203,6 +284,12 @@ func (s *SplitStore) ListDocuments(ctx context.Context, f Filter) ([]*Document, 
 	return s.Primary.ListDocuments(ctx, f)
 }
 func (s *SplitStore) SaveEnvelope(ctx context.Context, env *Envelope) error {
+	return s.Primary.SaveEnvelope(ctx, env)
+}
+func (s *SplitStore) UpdateEnvelope(ctx context.Context, env *Envelope) error {
+	if updater, ok := s.Primary.(EnvelopeUpdater); ok {
+		return updater.UpdateEnvelope(ctx, env)
+	}
 	return s.Primary.SaveEnvelope(ctx, env)
 }
 func (s *SplitStore) GetEnvelope(ctx context.Context, tenantID, id string) (*Envelope, error) {
@@ -270,4 +357,7 @@ func (s *SplitStore) GetLatestAudit(ctx context.Context, tenantID string) (*Audi
 }
 func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
 	return s.AuditStore.ListAudit(ctx, f)
+}
+func (s *SplitStore) WalkAudit(ctx context.Context, tenantID string, visit func(*AuditEntry) error) error {
+	return WalkAudit(ctx, s.AuditStore, tenantID, visit)
 }

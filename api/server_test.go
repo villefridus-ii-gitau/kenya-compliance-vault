@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/api"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/api"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
 )
 
 func doJSON(t *testing.T, h http.Handler, method, target string, payload any) (int, map[string]any) {

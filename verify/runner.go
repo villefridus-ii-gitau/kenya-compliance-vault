@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/routes"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/routes"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
 )
 
 // CheckResult captures a single compliance verification check.

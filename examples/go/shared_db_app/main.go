@@ -14,13 +14,13 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
-	sdk "github.com/kenya-compliance-vault/kenya-compliance-vault/sdk/go"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
+	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
 )
 
 func main() {

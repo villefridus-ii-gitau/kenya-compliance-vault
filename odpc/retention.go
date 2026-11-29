@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // disposalActionAliases keeps a misspelled disposal method from turning a
@@ -22,6 +22,18 @@ var disposalActionAliases = map[string]string{
 
 // ErrLegalHoldActive prevents premature disposal of a document under legal hold.
 var ErrLegalHoldActive = errors.New("document cannot be disposed while under active legal hold")
+
+// ErrDisposalStarted prevents a hold change after disposal has begun.
+var ErrDisposalStarted = errors.New("document disposal has already begun")
+
+// ErrRetentionActive prevents deletion before the document's retention date.
+var ErrRetentionActive = errors.New("document retention period has not ended")
+
+// ErrDisposalRequiresApplication indicates the policy requires archival or anonymization.
+var ErrDisposalRequiresApplication = errors.New("disposal action must be handled by the application")
+
+// MaxRetentionDays bounds supported retention schedules and licence lookaheads.
+const MaxRetentionDays = 36500
 
 // RetentionService manages DPA §25 / Reg. 35 storage-limitation schedules, legal
 // holds, secure disposal, and facility/caregiver/ODPC licence expiry alerts.
@@ -41,8 +53,8 @@ func (s *RetentionService) RegisterPolicy(ctx context.Context, pol *store.Retent
 	if pol == nil {
 		return nil, fmt.Errorf("retention policy is required")
 	}
-	if strings.TrimSpace(pol.Name) == "" || pol.RetentionDays <= 0 {
-		return nil, fmt.Errorf("policy name and positive retention_days are required")
+	if strings.TrimSpace(pol.Name) == "" || pol.RetentionDays <= 0 || pol.RetentionDays > MaxRetentionDays {
+		return nil, fmt.Errorf("policy name and retention_days between 1 and %d are required", MaxRetentionDays)
 	}
 	if pol.ID == "" {
 		pol.ID = crypto.RandomID("ret")
@@ -72,14 +84,17 @@ func (s *RetentionService) PlaceLegalHold(ctx context.Context, tenantID, docID, 
 	if err != nil {
 		return nil, err
 	}
+	if doc.DisposalPending || doc.DisposedAt != nil {
+		return nil, ErrDisposalStarted
+	}
 	doc.LegalHold = true
 	doc.LegalHoldReason = reason
-	if err := s.store.SaveDocument(ctx, doc); err != nil {
+	if err := store.UpdateDocument(ctx, s.store, doc); err != nil {
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
-			TenantID: tenantID, ActorID: actorID, Action: "odpc.retention.legal_hold_placed",
+		s.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: doc.TenantID, ActorID: actorID, Action: "odpc.retention.legal_hold_placed",
 			ResourceType: "document", ResourceID: docID, Details: map[string]any{"reason": reason},
 		})
 	}
@@ -92,14 +107,17 @@ func (s *RetentionService) ReleaseLegalHold(ctx context.Context, tenantID, docID
 	if err != nil {
 		return nil, err
 	}
+	if doc.DisposalPending || doc.DisposedAt != nil {
+		return nil, ErrDisposalStarted
+	}
 	doc.LegalHold = false
 	doc.LegalHoldReason = ""
-	if err := s.store.SaveDocument(ctx, doc); err != nil {
+	if err := store.UpdateDocument(ctx, s.store, doc); err != nil {
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
-			TenantID: tenantID, ActorID: actorID, Action: "odpc.retention.legal_hold_released",
+		s.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: doc.TenantID, ActorID: actorID, Action: "odpc.retention.legal_hold_released",
 			ResourceType: "document", ResourceID: docID,
 		})
 	}
@@ -114,10 +132,10 @@ func (s *RetentionService) ListDueForDisposal(ctx context.Context, tenantID stri
 	}
 	var due []*store.Document
 	for _, d := range docs {
-		if d.DisposedAt != nil || d.LegalHold || d.RetainUntil == nil {
+		if d.DisposedAt != nil || d.LegalHold {
 			continue
 		}
-		if !now.Before(*d.RetainUntil) {
+		if d.DisposalPending || (d.RetainUntil != nil && !now.Before(*d.RetainUntil)) {
 			due = append(due, d)
 		}
 	}
@@ -130,22 +148,47 @@ func (s *RetentionService) DisposeDocument(ctx context.Context, tenantID, docID,
 	if err != nil {
 		return nil, err
 	}
+	if doc.DisposedAt != nil {
+		return doc, nil
+	}
 	if doc.LegalHold {
 		return nil, fmt.Errorf("%w (reason: %s)", ErrLegalHoldActive, doc.LegalHoldReason)
 	}
-	if s.blobs != nil && doc.BlobKey != "" {
+	if !doc.DisposalPending {
+		if doc.RetainUntil != nil && time.Now().Before(*doc.RetainUntil) {
+			return nil, ErrRetentionActive
+		}
+		if doc.RetentionPolicyID != "" {
+			policy, err := s.store.GetRetentionPolicy(ctx, doc.TenantID, doc.RetentionPolicyID)
+			if err != nil {
+				return nil, fmt.Errorf("resolving disposal policy: %w", err)
+			}
+			if policy.DisposalAction != "delete" && policy.DisposalAction != "" {
+				return nil, ErrDisposalRequiresApplication
+			}
+		}
+		doc.DisposalPending = true
+		if err := store.UpdateDocument(ctx, s.store, doc); err != nil {
+			return nil, err
+		}
+	}
+	if doc.BlobKey != "" {
+		if s.blobs == nil {
+			return nil, fmt.Errorf("document disposal requires a blob store")
+		}
 		if err := s.blobs.Delete(ctx, doc.BlobKey); err != nil {
 			return nil, err
 		}
 	}
 	now := time.Now().UTC()
 	doc.DisposedAt = &now
-	if err := s.store.SaveDocument(ctx, doc); err != nil {
+	doc.DisposalPending = false
+	if err := store.UpdateDocument(ctx, s.store, doc); err != nil {
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
-			TenantID: tenantID, ActorID: actorID, Action: "odpc.retention.disposed",
+		s.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: doc.TenantID, ActorID: actorID, Action: "odpc.retention.disposed",
 			ResourceType: "document", ResourceID: docID,
 		})
 	}
@@ -179,7 +222,10 @@ func (s *RetentionService) ListExpiringLicenses(ctx context.Context, tenantID st
 	if withinDays <= 0 {
 		withinDays = 30
 	}
-	cutoff := now.Add(time.Duration(withinDays) * 24 * time.Hour)
+	if withinDays > MaxRetentionDays {
+		return nil, fmt.Errorf("days must be no more than %d", MaxRetentionDays)
+	}
+	cutoff := now.AddDate(0, 0, withinDays)
 	var out []*store.ComplianceLicense
 	for _, l := range all {
 		if l.Status == "revoked" {
@@ -197,7 +243,7 @@ func computeLicenseStatus(expiresAt, now time.Time, warnDays int) string {
 	if !expiresAt.After(now) {
 		return "expired"
 	}
-	if !expiresAt.After(now.Add(time.Duration(warnDays) * 24 * time.Hour)) {
+	if !expiresAt.After(now.AddDate(0, 0, warnDays)) {
 		return "expiring_soon"
 	}
 	return "active"

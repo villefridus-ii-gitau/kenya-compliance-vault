@@ -5,7 +5,6 @@
 package vault
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
@@ -15,17 +14,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/esign"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/odpc"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/local"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/memory"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/local"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // classificationAliases accepts common spellings of DPA sensitivity levels so
@@ -46,6 +45,9 @@ var ErrInvalidClassification = errors.New("invalid document classification")
 // MaxDocumentBytes is the largest document accepted by UploadDocument, even
 // when the library is called directly without the HTTP layer.
 const MaxDocumentBytes = storage.MaxBlobBytes
+
+// ErrEncryptionKeyRequired indicates that a filesystem store needs a stable key.
+var ErrEncryptionKeyRequired = errors.New("encryption key is required for persistent blobs")
 
 // ErrDocumentTooLarge is returned when an uploaded document exceeds MaxDocumentBytes.
 var ErrDocumentTooLarge = storage.ErrBlobTooLarge
@@ -72,10 +74,11 @@ type Config struct {
 
 	BlobStore      storage.BlobStore
 	BlobDir        string // When set, uses local filesystem encrypted BlobStore; otherwise memory
-	EncryptionKey  []byte // 32-byte AES-256 key (auto-generated if omitted)
+	EncryptionKey  []byte // 32-byte AES-256 key (optional only for in-memory blobs)
 	SigningKeyID   string
 	SigningPubKey  ed25519.PublicKey
 	SigningPrivKey ed25519.PrivateKey
+	VerifySigner   esign.SignerVerifier
 
 	// SignuDoc configures the external adapter. When nil, native KICA e-signing
 	// still works, but incoming SignuDoc webhooks are rejected because no HMAC
@@ -117,8 +120,21 @@ type ComplianceVault struct {
 
 // New initializes a ComplianceVault from cfg, migrating schemas if AutoMigrate is true.
 func New(cfg Config) (*ComplianceVault, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return NewContext(ctx, cfg)
+}
+
+// NewContext initializes the vault, using ctx for database startup and migrations.
+func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(cfg.EncryptionKey) != 0 && len(cfg.EncryptionKey) != 32 {
 		return nil, fmt.Errorf("%w: got %d bytes", crypto.ErrInvalidKeySize, len(cfg.EncryptionKey))
+	}
+	if cfg.BlobDir != "" && isNil(cfg.BlobStore) && len(cfg.EncryptionKey) == 0 {
+		return nil, ErrEncryptionKeyRequired
 	}
 	// Normalize database provider names up front. Without this a typo such as
 	// "postgress" could be silently ignored by callers that fall back to an
@@ -137,24 +153,6 @@ func New(cfg Config) (*ComplianceVault, error) {
 		}
 		cfg.AuditDBDialect = d
 	}
-	// Reject mismatched or malformed Ed25519 keys before any seal is created;
-	// otherwise every KICA §83P seal would be unverifiable with the configured
-	// public key. A private key alone is enough: derive the matching public key.
-	if len(cfg.SigningPrivKey) != 0 && len(cfg.SigningPrivKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("%w: private key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(cfg.SigningPrivKey), ed25519.PrivateKeySize)
-	}
-	if len(cfg.SigningPubKey) != 0 && len(cfg.SigningPubKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: public key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(cfg.SigningPubKey), ed25519.PublicKeySize)
-	}
-	if len(cfg.SigningPrivKey) == ed25519.PrivateKeySize {
-		derived := cfg.SigningPrivKey.Public().(ed25519.PublicKey)
-		if len(cfg.SigningPubKey) == 0 {
-			cfg.SigningPubKey = derived
-		} else if !bytes.Equal(cfg.SigningPubKey, derived) {
-			return nil, fmt.Errorf("%w: public key does not match private key", crypto.ErrInvalidSigningKey)
-		}
-	}
-
 	st := cfg.Store
 	if isNil(st) {
 		st = nil
@@ -176,7 +174,7 @@ func New(cfg Config) (*ComplianceVault, error) {
 			if dialect == "" {
 				dialect = sqlstore.DialectSQLite
 			}
-			s, err := sqlstore.Open(dialect, cfg.DSN, sqlstore.Options{
+			s, err := sqlstore.OpenContext(ctx, dialect, cfg.DSN, sqlstore.Options{
 				Dialect:     dialect,
 				TablePrefix: cfg.TablePrefix,
 				SchemaName:  cfg.SchemaName,
@@ -198,7 +196,7 @@ func New(cfg Config) (*ComplianceVault, error) {
 		if audDialect == "" {
 			audDialect = sqlstore.DialectSQLite
 		}
-		audStore, err := sqlstore.Open(audDialect, cfg.AuditDBDSN, sqlstore.Options{
+		audStore, err := sqlstore.OpenContext(ctx, audDialect, cfg.AuditDBDSN, sqlstore.Options{
 			Dialect:     audDialect,
 			TablePrefix: "audit_",
 		})
@@ -207,13 +205,6 @@ func New(cfg Config) (*ComplianceVault, error) {
 			return nil, fmt.Errorf("opening separate audit database: %w", err)
 		}
 		st = store.NewSplitStore(st, audStore)
-	}
-
-	if cfg.AutoMigrate {
-		if err := st.Migrate(context.Background()); err != nil {
-			_ = st.Close()
-			return nil, err
-		}
 	}
 
 	aesKey := cfg.EncryptionKey
@@ -258,7 +249,10 @@ func New(cfg Config) (*ComplianceVault, error) {
 	retSvc := odpc.NewRetentionService(st, blobs, aud)
 	readySvc := odpc.NewReadinessService(st, aud, dsarSvc, retSvc)
 
-	esignEng, err := esign.NewEngine(st, blobs, aud, cfg.SigningKeyID, cfg.SigningPubKey, cfg.SigningPrivKey)
+	esignEng, err := esign.NewEngineWithVerifier(st, blobs, aud, cfg.SigningKeyID, cfg.SigningPubKey, cfg.SigningPrivKey, cfg.VerifySigner)
+	if err == nil && cfg.AutoMigrate {
+		err = st.Migrate(ctx)
+	}
 	if err != nil {
 		_ = st.Close()
 		if ownsBlobs {
@@ -338,36 +332,34 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 	if req.Category == "" {
 		req.Category = "general"
 	}
-	if req.RetentionDays < 0 {
-		return nil, fmt.Errorf("retention_days must not be negative (got %d)", req.RetentionDays)
-	}
-
-	id := crypto.RandomID("doc")
-	// A tenant ID is caller-controlled. Treat it like a file name when building
-	// the blob key so "../tenant" or "tenant/subdir" cannot escape or reshape
-	// the storage namespace.
-	tenantPrefix := "default"
-	if strings.TrimSpace(req.TenantID) != "" {
-		tenantPrefix = sanitizeKeyPart(req.TenantID)
-	}
-	blobKey := fmt.Sprintf("%s/%s_%s", tenantPrefix, id, sanitizeKeyPart(req.FileName))
-	sha, size, err := v.Blobs.Put(ctx, blobKey, req.Data)
-	if err != nil {
-		return nil, err
+	if req.RetentionDays < 0 || req.RetentionDays > odpc.MaxRetentionDays {
+		return nil, fmt.Errorf("retention_days must be between 0 and %d", odpc.MaxRetentionDays)
 	}
 
 	now := time.Now().UTC()
 	var retainUntil *time.Time
+	days := req.RetentionDays
 	if req.RetentionPolicyID != "" {
-		if pol, err := v.Store.GetRetentionPolicy(ctx, req.TenantID, req.RetentionPolicyID); err == nil {
-			t := now.Add(time.Duration(pol.RetentionDays) * 24 * time.Hour)
-			retainUntil = &t
+		pol, err := v.Store.GetRetentionPolicy(ctx, req.TenantID, req.RetentionPolicyID)
+		if err != nil {
+			return nil, fmt.Errorf("resolving retention policy: %w", err)
 		}
-	} else if req.RetentionDays > 0 {
-		t := now.Add(time.Duration(req.RetentionDays) * 24 * time.Hour)
+		if pol.TenantID != req.TenantID || !pol.Active || pol.RetentionDays <= 0 || pol.RetentionDays > odpc.MaxRetentionDays {
+			return nil, fmt.Errorf("retention policy is inactive or invalid")
+		}
+		days = pol.RetentionDays
+	}
+	if days > 0 {
+		t := now.AddDate(0, 0, days)
 		retainUntil = &t
 	}
 
+	id := crypto.RandomID("doc")
+	blobKey := "documents/" + id
+	sha, size, err := v.Blobs.Put(ctx, blobKey, req.Data)
+	if err != nil {
+		return nil, err
+	}
 	doc := &store.Document{
 		ID:                id,
 		TenantID:          req.TenantID,
@@ -386,9 +378,19 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 		Metadata:          req.Metadata,
 	}
 	if err := v.Store.SaveDocument(ctx, doc); err != nil {
-		return nil, err
+		// A failed remote write can have committed. Only remove the blob
+		// when the metadata store confirms the document does not exist.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, lookup := v.Store.GetDocument(cleanup, req.TenantID, id)
+		if errors.Is(lookup, store.ErrNotFound) {
+			if remove := v.Blobs.Delete(cleanup, blobKey); remove != nil {
+				return nil, errors.Join(err, fmt.Errorf("removing unreferenced document blob: %w", remove))
+			}
+		}
+		return nil, fmt.Errorf("saving document metadata: %w", err)
 	}
-	_, _ = v.Audit.Record(ctx, audit.Event{
+	v.Audit.RecordBestEffort(ctx, audit.Event{
 		TenantID: req.TenantID, ActorID: req.ActorID, Action: "vault.document.uploaded",
 		ResourceType: "document", ResourceID: doc.ID,
 		Details: map[string]any{"category": doc.Category, "classification": doc.Classification, "size_bytes": doc.SizeBytes},
@@ -402,17 +404,22 @@ func (v *ComplianceVault) DownloadDocument(ctx context.Context, tenantID, docID,
 	if err != nil {
 		return nil, nil, err
 	}
-	if doc.DisposedAt != nil {
+	if doc.DisposedAt != nil || doc.DisposalPending {
 		return nil, nil, fmt.Errorf("document %q has been disposed", docID)
 	}
 	data, err := v.Blobs.Get(ctx, doc.BlobKey)
 	if err != nil {
 		return nil, nil, err
 	}
-	_, _ = v.Audit.Record(ctx, audit.Event{
-		TenantID: tenantID, ActorID: actorID, Action: "vault.document.downloaded",
+	if int64(len(data)) != doc.SizeBytes || !crypto.HashEqual(crypto.SHA256Hex(data), doc.SHA256) {
+		return nil, nil, storage.ErrBlobTampered
+	}
+	if _, err := v.Audit.Record(ctx, audit.Event{
+		TenantID: doc.TenantID, ActorID: actorID, Action: "vault.document.downloaded",
 		ResourceType: "document", ResourceID: docID,
-	})
+	}); err != nil {
+		return nil, nil, fmt.Errorf("auditing document download: %w", err)
+	}
 	return doc, data, nil
 }
 
@@ -429,31 +436,4 @@ func isNil(v any) bool {
 	default:
 		return false
 	}
-}
-
-func sanitizeKeyPart(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	if b.Len() == 0 {
-		return "blob"
-	}
-	// "." and ".." are technically made of allowed characters but are never a
-	// safe path component (and ".." as a tenant would escape the blob root).
-	out := b.String()
-	if out == "." || out == ".." {
-		return "blob"
-	}
-	// Bound the file-name component so a very long name cannot overflow the
-	// filesystem's per-component limit.
-	const maxKeyPart = 180
-	if len(out) > maxKeyPart {
-		out = out[:maxKeyPart]
-	}
-	return out
 }

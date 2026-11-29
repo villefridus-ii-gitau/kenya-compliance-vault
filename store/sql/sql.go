@@ -17,9 +17,10 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // Dialect selects SQL quoting, placeholder, and DDL conventions.
@@ -151,6 +152,13 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 // Open opens a dedicated compliance database connection and pings it.
 // Ensure the appropriate driver is registered (e.g. blank-import store/sql/drivers).
 func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return OpenContext(ctx, dialect, dsn, opts)
+}
+
+// OpenContext opens and pings a dedicated compliance database using ctx.
+func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options) (*Store, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, fmt.Errorf("dsn is required for a dedicated SQL store (use \":memory:\" for an ephemeral SQLite database)")
 	}
@@ -176,7 +184,13 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s db: %w", cleanOpts.Dialect, err)
 	}
-	if err := db.Ping(); err != nil {
+	if cleanOpts.Dialect == DialectSQLite {
+		// An in-memory database belongs to one connection. For files, also
+		// serialize access from this handle to avoid competing SQLite writers.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+	}
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("connecting to %s db: %w", cleanOpts.Dialect, err)
 	}
@@ -227,6 +241,15 @@ func (s *Store) ph(idx int) string {
 	default:
 		return "?"
 	}
+}
+
+func (s *Store) eq(col string, idx int) string {
+	param := s.ph(idx)
+	if s.opts.Dialect == DialectMySQL {
+		// Legacy MySQL schemas may have case-insensitive, space-padding collations.
+		param = "CAST(" + param + " AS BINARY)"
+	}
+	return col + " = " + param
 }
 
 func (s *Store) textType(maxLen int) string {
@@ -280,6 +303,37 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("migrating compliance table: %w (ddl=%s)", err, ddl)
 		}
+	}
+	return s.migrateAuditIndex(ctx)
+}
+
+func (s *Store) migrateAuditIndex(ctx context.Context) error {
+	tbl := s.opts.TablePrefix + "audit_log"
+	idx := s.opts.TablePrefix + "audit_tenant_seq"
+	var query string
+	switch s.opts.Dialect {
+	case DialectPostgres, DialectSQLite:
+		query = "CREATE UNIQUE INDEX IF NOT EXISTS " + s.quoteIdent(idx) + " ON " + s.table("audit_log") + " (tenant_id, seq)"
+	case DialectMySQL:
+		// MySQL and MariaDB differ on IF NOT EXISTS for indexes.
+		const lookup = "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND index_name = ? AND non_unique = 0"
+		var found int
+		if err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); err != nil || found > 0 {
+			return err
+		}
+		query = "CREATE UNIQUE INDEX " + s.quoteIdent(idx) + " ON " + s.table("audit_log") + " (tenant_id, seq)"
+		if _, err := s.db.ExecContext(ctx, query); err != nil {
+			// Another instance may have completed the same migration.
+			if check := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); check != nil || found == 0 {
+				return fmt.Errorf("creating unique audit sequence index: %w", err)
+			}
+		}
+		return nil
+	default:
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, query); err != nil {
+		return fmt.Errorf("creating unique audit sequence index: %w", err)
 	}
 	return nil
 }
@@ -373,10 +427,10 @@ func (s *Store) upsert(ctx context.Context, tableName string, cols []string, val
 }
 
 func getByID[T any](ctx context.Context, s *Store, tableName, tenantID, id string) (*T, error) {
-	q := fmt.Sprintf("SELECT payload FROM %s WHERE id = %s", s.table(tableName), s.ph(1))
+	q := "SELECT payload FROM " + s.table(tableName) + " WHERE " + s.eq("id", 1)
 	args := []any{id}
 	if tenantID != "" {
-		q += " AND tenant_id = " + s.ph(2)
+		q += " AND " + s.eq("tenant_id", 2)
 		args = append(args, tenantID)
 	}
 	var raw string
@@ -395,6 +449,15 @@ func getByID[T any](ctx context.Context, s *Store, tableName, tenantID, id strin
 }
 
 func listByWhere[T any](ctx context.Context, s *Store, tableName string, conds []string, args []any, orderBy string, f store.Filter) ([]*T, error) {
+	var out []*T
+	err := walkByWhere(ctx, s, tableName, conds, args, orderBy, f, func(item *T) error {
+		out = append(out, item)
+		return nil
+	})
+	return out, err
+}
+
+func walkByWhere[T any](ctx context.Context, s *Store, tableName string, conds []string, args []any, orderBy string, f store.Filter, visit func(*T) error) error {
 	q := "SELECT payload FROM " + s.table(tableName)
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
@@ -402,47 +465,75 @@ func listByWhere[T any](ctx context.Context, s *Store, tableName string, conds [
 	if orderBy != "" {
 		q += " ORDER BY " + orderBy
 	}
-	if f.Limit > 0 {
-		q += fmt.Sprintf(" LIMIT %d", f.Limit)
-	}
-	if f.Offset > 0 {
-		q += fmt.Sprintf(" OFFSET %d", f.Offset)
-	}
+	q += s.page(f.Limit, f.Offset)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out []*T
 	for rows.Next() {
-		var raw string
+		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, err
+			return err
 		}
 		var item T
-		if err := json.Unmarshal([]byte(raw), &item); err != nil {
-			return nil, err
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return err
 		}
-		out = append(out, &item)
+		if err := visit(&item); err != nil {
+			return err
+		}
 	}
-	return out, rows.Err()
+	return rows.Err()
+}
+
+func (s *Store) page(limit, offset int) string {
+	clause := ""
+	switch {
+	case s.opts.Dialect == DialectSQLServer || s.opts.Dialect == DialectOracle:
+		if limit > 0 || offset > 0 {
+			clause = fmt.Sprintf(" OFFSET %d ROWS", max(offset, 0))
+			if limit > 0 {
+				clause += fmt.Sprintf(" FETCH NEXT %d ROWS ONLY", limit)
+			}
+		}
+		return clause
+	case limit > 0:
+		clause = fmt.Sprintf(" LIMIT %d", limit)
+	case offset > 0 && s.opts.Dialect == DialectSQLite:
+		clause = " LIMIT -1"
+	case offset > 0 && s.opts.Dialect == DialectMySQL:
+		clause = " LIMIT 18446744073709551615"
+	}
+	if offset > 0 {
+		clause += fmt.Sprintf(" OFFSET %d", offset)
+	}
+	return clause
 }
 
 func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
-	b, _ := json.Marshal(doc)
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "documents", []string{"id", "tenant_id", "owner_id", "category", "payload"},
 		[]any{doc.ID, doc.TenantID, doc.OwnerID, doc.Category, string(b)})
 }
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
 	return getByID[store.Document](ctx, s, "documents", tenantID, id)
 }
+
+func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
+	return s.replaceVersioned(ctx, "documents", doc.ID, doc.TenantID, doc.Revision, doc, "")
+}
+
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Document, error) {
 	var conds []string
 	var args []any
 	addCond := func(col, val string) {
 		if val != "" {
 			args = append(args, val)
-			conds = append(conds, col+" = "+s.ph(len(args)))
+			conds = append(conds, s.eq(col, len(args)))
 		}
 	}
 	addCond("tenant_id", f.TenantID)
@@ -452,15 +543,65 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Doc
 }
 
 func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
-	b, _ := json.Marshal(env)
+	b, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "envelopes", []string{"id", "tenant_id", "external_id", "status", "payload"},
 		[]any{env.ID, env.TenantID, env.ExternalID, string(env.Status), string(b)})
 }
 func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.Envelope, error) {
 	return getByID[store.Envelope](ctx, s, "envelopes", tenantID, id)
 }
+
+// UpdateEnvelope conditionally replaces a record without changing the schema.
+// The payload comparison also protects against an intervening unversioned save.
+func (s *Store) UpdateEnvelope(ctx context.Context, env *store.Envelope) error {
+	return s.replaceVersioned(ctx, "envelopes", env.ID, env.TenantID, env.Revision, env, env.Status)
+}
+
+func (s *Store) replaceVersioned(ctx context.Context, table, id, tenantID string, revision uint64, updated any, status store.EnvelopeStatus) error {
+	where := " WHERE " + s.eq("id", 1) + " AND " + s.eq("tenant_id", 2)
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, "SELECT payload FROM "+s.table(table)+where, id, tenantID).Scan(&raw)
+	if errors.Is(err, stdsql.ErrNoRows) {
+		return store.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var current struct{ Revision uint64 }
+	if err := json.Unmarshal(raw, &current); err != nil {
+		return err
+	}
+	if revision == 0 || current.Revision != revision-1 {
+		return store.ErrConflict
+	}
+	payload, err := json.Marshal(updated)
+	if err != nil {
+		return err
+	}
+	query := "UPDATE " + s.table(table) + " SET payload = " + s.ph(1)
+	args := []any{string(payload)}
+	if status != "" {
+		query += ", status = " + s.ph(2)
+		args = append(args, status)
+	}
+	n := len(args)
+	query += " WHERE " + s.eq("id", n+1) + " AND " + s.eq("tenant_id", n+2) + " AND " + s.eq("payload", n+3)
+	args = append(args, id, tenantID, string(raw))
+	result, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err == nil && changed == 0 {
+		return store.ErrConflict
+	}
+	return err
+}
 func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*store.Envelope, error) {
-	q := fmt.Sprintf("SELECT payload FROM %s WHERE external_id = %s", s.table("envelopes"), s.ph(1))
+	q := "SELECT payload FROM " + s.table("envelopes") + " WHERE " + s.eq("external_id", 1)
 	var raw string
 	err := s.db.QueryRowContext(ctx, q, externalID).Scan(&raw)
 	if errors.Is(err, stdsql.ErrNoRows) {
@@ -480,17 +621,20 @@ func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Env
 	var args []any
 	if f.TenantID != "" {
 		args = append(args, f.TenantID)
-		conds = append(conds, "tenant_id = "+s.ph(len(args)))
+		conds = append(conds, s.eq("tenant_id", len(args)))
 	}
 	if f.Status != "" {
 		args = append(args, f.Status)
-		conds = append(conds, "status = "+s.ph(len(args)))
+		conds = append(conds, s.eq("status", len(args)))
 	}
 	return listByWhere[store.Envelope](ctx, s, "envelopes", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error {
-	b, _ := json.Marshal(rec)
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "consents", []string{"id", "tenant_id", "subject_id", "purpose", "status", "payload"},
 		[]any{rec.ID, rec.TenantID, rec.SubjectID, rec.Purpose, string(rec.Status), string(b)})
 }
@@ -503,14 +647,17 @@ func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.Cons
 	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"subject_id", f.SubjectID}, {"purpose", f.Purpose}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
-			conds = append(conds, pair[0]+" = "+s.ph(len(args)))
+			conds = append(conds, s.eq(pair[0], len(args)))
 		}
 	}
 	return listByWhere[store.ConsentRecord](ctx, s, "consents", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
-	b, _ := json.Marshal(req)
+	b, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "dsar_requests", []string{"id", "tenant_id", "subject_id", "status", "payload"},
 		[]any{req.ID, req.TenantID, req.SubjectID, string(req.Status), string(b)})
 }
@@ -523,14 +670,17 @@ func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARReq
 	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"subject_id", f.SubjectID}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
-			conds = append(conds, pair[0]+" = "+s.ph(len(args)))
+			conds = append(conds, s.eq(pair[0], len(args)))
 		}
 	}
 	return listByWhere[store.DSARRequest](ctx, s, "dsar_requests", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error {
-	b, _ := json.Marshal(inc)
+	b, err := json.Marshal(inc)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "breaches", []string{"id", "tenant_id", "status", "payload"},
 		[]any{inc.ID, inc.TenantID, inc.Status, string(b)})
 }
@@ -542,17 +692,20 @@ func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.Brea
 	var args []any
 	if f.TenantID != "" {
 		args = append(args, f.TenantID)
-		conds = append(conds, "tenant_id = "+s.ph(len(args)))
+		conds = append(conds, s.eq("tenant_id", len(args)))
 	}
 	if f.Status != "" {
 		args = append(args, f.Status)
-		conds = append(conds, "status = "+s.ph(len(args)))
+		conds = append(conds, s.eq("status", len(args)))
 	}
 	return listByWhere[store.BreachIncident](ctx, s, "breaches", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer) error {
-	b, _ := json.Marshal(tr)
+	b, err := json.Marshal(tr)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "transfers", []string{"id", "tenant_id", "payload"},
 		[]any{tr.ID, tr.TenantID, string(b)})
 }
@@ -561,13 +714,16 @@ func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.Cro
 	var args []any
 	if f.TenantID != "" {
 		args = append(args, f.TenantID)
-		conds = append(conds, "tenant_id = "+s.ph(len(args)))
+		conds = append(conds, s.eq("tenant_id", len(args)))
 	}
 	return listByWhere[store.CrossBorderTransfer](ctx, s, "transfers", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPolicy) error {
-	b, _ := json.Marshal(pol)
+	b, err := json.Marshal(pol)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "retention_policies", []string{"id", "tenant_id", "category", "payload"},
 		[]any{pol.ID, pol.TenantID, pol.Category, string(b)})
 }
@@ -579,17 +735,20 @@ func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*s
 	var args []any
 	if f.TenantID != "" {
 		args = append(args, f.TenantID)
-		conds = append(conds, "tenant_id = "+s.ph(len(args)))
+		conds = append(conds, s.eq("tenant_id", len(args)))
 	}
 	if f.Category != "" {
 		args = append(args, f.Category)
-		conds = append(conds, "category = "+s.ph(len(args)))
+		conds = append(conds, s.eq("category", len(args)))
 	}
 	return listByWhere[store.RetentionPolicy](ctx, s, "retention_policies", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) error {
-	b, _ := json.Marshal(lic)
+	b, err := json.Marshal(lic)
+	if err != nil {
+		return err
+	}
 	return s.upsert(ctx, "licenses", []string{"id", "tenant_id", "entity_id", "status", "payload"},
 		[]any{lic.ID, lic.TenantID, lic.EntityID, lic.Status, string(b)})
 }
@@ -599,30 +758,44 @@ func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.Comp
 	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"entity_id", f.EntityID}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
-			conds = append(conds, pair[0]+" = "+s.ph(len(args)))
+			conds = append(conds, s.eq(pair[0], len(args)))
 		}
 	}
 	return listByWhere[store.ComplianceLicense](ctx, s, "licenses", conds, args, "id ASC", f)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
-	b, _ := json.Marshal(entry)
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
 	q := fmt.Sprintf("INSERT INTO %s (id, seq, tenant_id, payload) VALUES (%s, %s, %s, %s)",
 		s.table("audit_log"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	_, err := s.db.ExecContext(ctx, q, entry.ID, entry.Sequence, entry.TenantID, string(b))
+	if s.opts.Dialect == DialectPostgres || s.opts.Dialect == DialectSQLite {
+		q += " ON CONFLICT (tenant_id, seq) DO NOTHING"
+		result, err := s.db.ExecContext(ctx, q, entry.ID, entry.Sequence, entry.TenantID, string(b))
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err == nil && count == 0 {
+			return store.ErrConflict
+		}
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, q, entry.ID, entry.Sequence, entry.TenantID, string(b))
+	if err != nil && s.opts.Dialect == DialectMySQL {
+		if head, lookup := s.GetLatestAudit(ctx, entry.TenantID); lookup == nil && head.Sequence >= entry.Sequence {
+			return store.ErrConflict
+		}
+	}
 	return err
 }
 
 func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
-	q := fmt.Sprintf("SELECT payload FROM %s", s.table("audit_log"))
-	var args []any
-	if tenantID != "" {
-		q += " WHERE tenant_id = " + s.ph(1)
-		args = append(args, tenantID)
-	}
-	q += " ORDER BY seq DESC LIMIT 1"
+	q := "SELECT payload FROM " + s.table("audit_log") + " WHERE " + s.eq("tenant_id", 1) + " ORDER BY seq DESC" + s.page(1, 0)
 	var raw string
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, q, tenantID).Scan(&raw)
 	if errors.Is(err, stdsql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -636,12 +809,16 @@ func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.Aud
 	return &out, nil
 }
 
+func (s *Store) WalkAudit(ctx context.Context, tenantID string, visit func(*store.AuditEntry) error) error {
+	return walkByWhere(ctx, s, "audit_log", []string{s.eq("tenant_id", 1)}, []any{tenantID}, "seq ASC", store.Filter{}, visit)
+}
+
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
 	var conds []string
 	var args []any
 	if f.TenantID != "" {
 		args = append(args, f.TenantID)
-		conds = append(conds, "tenant_id = "+s.ph(len(args)))
+		conds = append(conds, s.eq("tenant_id", len(args)))
 	}
 	return listByWhere[store.AuditEntry](ctx, s, "audit_log", conds, args, "seq ASC", f)
 }

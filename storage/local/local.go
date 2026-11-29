@@ -1,18 +1,21 @@
 // Package local implements a filesystem BlobStore with path-traversal and
 // symlink-escape protection (via os.Root), optional AES-256-GCM encryption at
-// rest, and mandatory SHA-256 sidecar integrity verification.
+// rest, and SHA-256 integrity verification.
 package local
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
 )
 
 // BlobStore persists encrypted or plaintext blobs under RootDir on local disk.
@@ -21,7 +24,14 @@ type BlobStore struct {
 	RootDir string
 	root    *os.Root
 	aesKey  []byte
+	close   sync.Once
+	closeErr error
 }
+
+const blobMagic = "KCVB\x00\x01"
+const digestSize = 64 // lowercase hex SHA-256
+const encryptionOverhead = 12 + 16 // AES-GCM nonce and authentication tag
+const headerSize = len(blobMagic) + digestSize
 
 // NewBlobStore initializes a local filesystem BlobStore rooted at rootDir.
 // If aesKey is 32 bytes, all blobs are encrypted with AES-256-GCM before writing to disk.
@@ -50,12 +60,12 @@ func NewBlobStore(rootDir string, aesKey []byte) (*BlobStore, error) {
 // Close releases the directory handle held by the store. It is safe to call
 // more than once and is a no-op for stores that were never opened.
 func (s *BlobStore) Close() error {
-	if s.root == nil {
-		return nil
-	}
-	err := s.root.Close()
-	s.root = nil
-	return err
+	s.close.Do(func() {
+		if s.root != nil {
+			s.closeErr = s.root.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // resolveKey validates a caller-supplied key and returns a native path relative
@@ -64,20 +74,14 @@ func (s *BlobStore) Close() error {
 // platforms whose path separators and reserved names differ.
 func resolveKey(key string) (string, error) {
 	trimmed := strings.TrimSpace(key)
-	if trimmed == "" {
-		return "", fmt.Errorf("invalid empty blob key")
-	}
-	// Reject traversal components in the raw key (before Clean normalizes them).
-	for _, part := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if part == ".." {
-			return "", fmt.Errorf("invalid blob key %q", key)
-		}
-	}
-	clean := filepath.Clean(filepath.FromSlash(trimmed))
-	if clean == "." || clean == ".." || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" {
+	if trimmed == "." || strings.ContainsAny(trimmed, "\\:\x00") {
 		return "", fmt.Errorf("invalid blob key %q", key)
 	}
-	return clean, nil
+	rel, err := filepath.Localize(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid blob key %q: %w", key, err)
+	}
+	return rel, nil
 }
 
 func (s *BlobStore) rootPath(key string) (string, error) {
@@ -87,8 +91,11 @@ func (s *BlobStore) rootPath(key string) (string, error) {
 	return resolveKey(key)
 }
 
-// Put writes data (encrypted if aesKey is set) and a .sha256 sidecar file.
-func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int64, error) {
+// Put writes the data and its digest together using a temporary file and rename.
+func (s *BlobStore) Put(ctx context.Context, key string, data []byte) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	rel, err := s.rootPath(key)
 	if err != nil {
 		return "", 0, err
@@ -108,55 +115,121 @@ func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int
 		}
 		toWrite = enc
 	}
-	if err := s.root.WriteFile(rel, toWrite, 0o600); err != nil {
-		return "", 0, err
-	}
-	if err := s.root.WriteFile(rel+".sha256", []byte(plainSHA), 0o600); err != nil {
+	if err := s.writeBlob(ctx, rel, blobMagic+plainSHA, toWrite); err != nil {
 		return "", 0, err
 	}
 	return plainSHA, int64(len(data)), nil
 }
 
-// Get reads, decrypts (if encrypted), and verifies the SHA-256 sidecar of the blob.
-// A missing or altered sidecar fails closed with ErrBlobTampered.
-func (s *BlobStore) Get(_ context.Context, key string) ([]byte, error) {
+func (s *BlobStore) writeBlob(ctx context.Context, rel, header string, data []byte) error {
+	token, err := crypto.RandomToken(12)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(rel), ".kcv-"+token)
+	f, err := s.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer s.root.Remove(tmp)
+	_, err = f.WriteString(header)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.root.Rename(tmp, rel)
+}
+
+// Get reads, decrypts, and verifies a blob. Older blobs use a .sha256 sidecar.
+func (s *BlobStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rel, err := s.rootPath(key)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := s.root.ReadFile(rel)
+	raw, err := s.readBounded(rel, storage.MaxBlobBytes+int64(encryptionOverhead+headerSize))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, storage.ErrBlobNotFound
 		}
 		return nil, err
 	}
+	if len(raw) >= headerSize && string(raw[:len(blobMagic)]) == blobMagic {
+		if plain, ok := s.verifyBlob(raw[headerSize:], string(raw[len(blobMagic):headerSize])); ok {
+			return plain, nil
+		}
+	}
+	// Fall back to the previous format, including when a legacy file's
+	// first bytes happen to match the new header.
+	expected, err := s.readBounded(rel+".sha256", digestSize+16)
+	if err != nil {
+		return nil, storage.ErrBlobTampered
+	}
+	if plain, ok := s.verifyBlob(raw, strings.TrimSpace(string(expected))); ok {
+		return plain, nil
+	}
+	return nil, storage.ErrBlobTampered
+}
+
+func (s *BlobStore) readBounded(rel string, maxBytes int64) ([]byte, error) {
+	info, err := s.root.Stat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, storage.ErrBlobTampered
+	}
+	f, err := s.root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var data bytes.Buffer
+	data.Grow(int(info.Size()) + bytes.MinRead)
+	if _, err := data.ReadFrom(io.LimitReader(f, maxBytes+1)); err != nil {
+		return nil, err
+	}
+	if int64(data.Len()) > maxBytes {
+		return nil, storage.ErrBlobTampered
+	}
+	return data.Bytes(), nil
+}
+
+func (s *BlobStore) verifyBlob(raw []byte, expectedSHA string) ([]byte, bool) {
 	plain := raw
 	if len(s.aesKey) == 32 {
 		dec, err := crypto.DecryptAESGCM(s.aesKey, raw)
 		if err != nil {
-			return nil, storage.ErrBlobTampered
+			return nil, false
 		}
 		plain = dec
 	}
-	expectedSHA, err := s.root.ReadFile(rel + ".sha256")
-	if err != nil {
-		return nil, storage.ErrBlobTampered
-	}
-	if !crypto.HashEqual(strings.TrimSpace(string(expectedSHA)), crypto.SHA256Hex(plain)) {
-		return nil, storage.ErrBlobTampered
-	}
-	return plain, nil
+	return plain, int64(len(plain)) <= storage.MaxBlobBytes && crypto.HashEqual(expectedSHA, crypto.SHA256Hex(plain))
 }
 
 // Delete removes the blob and its .sha256 sidecar from disk.
-func (s *BlobStore) Delete(_ context.Context, key string) error {
+func (s *BlobStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rel, err := s.rootPath(key)
 	if err != nil {
 		return err
 	}
-	_ = s.root.Remove(rel + ".sha256")
 	if err := s.root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := s.root.Remove(rel + ".sha256"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

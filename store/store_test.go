@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
-	sqlstore "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql"
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func TestSplitStoreWithNilBackendsFailsSafely(t *testing.T) {

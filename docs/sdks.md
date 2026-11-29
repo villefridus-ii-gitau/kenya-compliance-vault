@@ -10,7 +10,7 @@ server when local validation fails.
 
 You have two Go entry points:
 
-1. **Module root** (`cv "github.com/kenya-compliance-vault/kenya-compliance-vault"`) —
+1. **Module root** (`cv "github.com/mwangigitau/kenya-compliance-vault"`) —
    the recommended, highest-level facade. It registers SQL drivers and re-exports
    types/errors.
 2. **`sdk/go`** — a thin lower-level facade with the same ideas, convenient when
@@ -19,7 +19,7 @@ You have two Go entry points:
 ### Module root quick reference
 
 ```go
-import cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+import cv "github.com/mwangigitau/kenya-compliance-vault"
 ```
 
 | Function | Purpose |
@@ -64,7 +64,7 @@ covered by `values/values_test.go`, `vault/misuse_test.go` and friends.
 ### `sdk/go`
 
 ```go
-import sdk "github.com/kenya-compliance-vault/kenya-compliance-vault/sdk/go"
+import sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
 
 v, err := sdk.NewVault(sdk.Config{
     SharedSQLDB: hostDB,

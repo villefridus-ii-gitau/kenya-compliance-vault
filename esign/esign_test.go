@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage/memory"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
 )
 
 func TestSequentialSigningKICA83BAndSealTamperDetection(t *testing.T) {
@@ -22,7 +22,10 @@ func TestSequentialSigningKICA83BAndSealTamperDetection(t *testing.T) {
 	st := nosql.NewMemoryStore()
 	blobs, _ := memory.NewBlobStore(nil)
 	aud := audit.NewLogger(st)
-	eng, err := NewEngine(st, blobs, aud, "", nil, nil)
+	// Host applications supply OTP/PIN/biometric verification. The test
+	// verifier accepts any proof so the sequential signing rules can be tested.
+	eng, err := NewEngineWithVerifier(st, blobs, aud, "", nil, nil,
+		func(context.Context, SignerChallenge, string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +139,9 @@ func TestSignuDocExternalAdapterAndWebhookHMAC(t *testing.T) {
 		WebhookSecret: secret,
 	}, st, aud)
 
-	doc := &store.Document{ID: "doc_1", TenantID: "gck", FileName: "consent.pdf", SHA256: "abc"}
-	env, err := client.SendToSignuDoc(ctx, "gck", doc, []byte("%PDF-1.4"), "Care Consent", "consent_form",
+	pdf := []byte("%PDF-1.4")
+	doc := &store.Document{ID: "doc_1", TenantID: "gck", FileName: "consent.pdf", SHA256: crypto.SHA256Hex(pdf)}
+	env, err := client.SendToSignuDoc(ctx, "gck", doc, pdf, "Care Consent", "consent_form",
 		[]store.Signer{{ID: "s1", Name: "Jane", Email: "jane@example.ke", Order: 1}}, nil, "admin")
 	if err != nil {
 		t.Fatal(err)

@@ -1,12 +1,13 @@
 package vault_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/vault"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/vault"
 )
 
 func TestInvalidEncryptionKeyRejected(t *testing.T) {
@@ -17,7 +18,11 @@ func TestInvalidEncryptionKeyRejected(t *testing.T) {
 
 func TestVaultCloseReleasesOwnedBlobStore(t *testing.T) {
 	ctx := context.Background()
-	v, err := vault.New(vault.Config{AutoMigrate: true, BlobDir: t.TempDir()})
+	v, err := vault.New(vault.Config{
+		AutoMigrate:   true,
+		BlobDir:       t.TempDir(),
+		EncryptionKey: bytes.Repeat([]byte{0x11}, 32),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

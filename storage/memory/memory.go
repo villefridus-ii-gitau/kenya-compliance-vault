@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
 )
 
 type blobEntry struct {
@@ -49,13 +49,15 @@ func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int
 		return "", 0, fmt.Errorf("%w: %d bytes (maximum %d)", storage.ErrBlobTooLarge, len(data), storage.MaxBlobBytes)
 	}
 	plainSHA := crypto.SHA256Hex(data)
-	stored := append([]byte(nil), data...)
+	var stored []byte
 	if len(s.aesKey) == 32 {
 		enc, err := crypto.EncryptAESGCM(s.aesKey, data)
 		if err != nil {
 			return "", 0, err
 		}
 		stored = enc
+	} else {
+		stored = append([]byte(nil), data...)
 	}
 	s.mu.Lock()
 	s.blobs[key] = blobEntry{ciphertext: stored, plainSHA: plainSHA}
@@ -81,6 +83,9 @@ func (s *BlobStore) Get(_ context.Context, key string) ([]byte, error) {
 	}
 	if crypto.SHA256Hex(plain) != entry.plainSHA {
 		return nil, storage.ErrBlobTampered
+	}
+	if len(s.aesKey) == 32 {
+		return plain, nil // GCM already allocated a buffer owned by this caller.
 	}
 	return append([]byte(nil), plain...), nil
 }

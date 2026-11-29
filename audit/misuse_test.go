@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 func TestUnconfiguredLoggerDoesNotPanic(t *testing.T) {

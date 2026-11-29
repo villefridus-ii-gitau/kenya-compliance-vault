@@ -1,7 +1,6 @@
-// Package audit implements an immutable, SHA-256 hash-chained, PII-redacted
+// Package audit implements an append-only, SHA-256 hash-chained, PII-redacted
 // audit trail aligned with Kenya Data Protection Act, 2019 accountability and
-// security safeguards. Any tampering, insertion, or deletion in storage breaks
-// the cryptographic chain detected by VerifyChain.
+// security safeguards. A trusted head hash can also detect truncation.
 package audit
 
 import (
@@ -9,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/redaction"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/redaction"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 // Event describes an auditable compliance action before redaction and hashing.
@@ -44,18 +45,14 @@ type ChainVerification struct {
 // Chains are serialized per tenant: tenants can be written concurrently while
 // entries within one tenant keep a strict, race-free hash-chain order.
 type Logger struct {
-	locks sync.Map // tenantID -> *sync.Mutex
+	locks [64]sync.Mutex
+	seed  maphash.Seed
 	store store.Store
 }
 
 // NewLogger creates an audit Logger backed by st.
 func NewLogger(st store.Store) *Logger {
-	return &Logger{store: st}
-}
-
-func (l *Logger) tenantLock(tenantID string) *sync.Mutex {
-	lock, _ := l.locks.LoadOrStore(tenantID, &sync.Mutex{})
-	return lock.(*sync.Mutex)
+	return &Logger{store: st, seed: maphash.MakeSeed()}
 }
 
 // Record scrubs PII from ev.Details, chains to the previous entry hash for the
@@ -64,32 +61,13 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
-	lock := l.tenantLock(ev.TenantID)
-	lock.Lock()
-	defer lock.Unlock()
-
 	if ev.Outcome == "" {
 		ev.Outcome = "success"
 	}
-	prevHash := "GENESIS"
-	var seq int64 = 1
-
-	latest, err := l.store.GetLatestAudit(ctx, ev.TenantID)
-	if err == nil && latest != nil {
-		prevHash = latest.EntryHash
-		seq = latest.Sequence + 1
-	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("reading latest audit entry: %w", err)
-	}
-
-	ts := time.Now().UTC().Truncate(time.Microsecond)
-	redacted := redaction.RedactMap(ev.Details)
-
 	entry := &store.AuditEntry{
-		Sequence:        seq,
+		HashVersion:     2,
 		ID:              crypto.RandomID("aud"),
 		TenantID:        ev.TenantID,
-		Timestamp:       ts,
 		ActorID:         ev.ActorID,
 		ActorRole:       ev.ActorRole,
 		Action:          ev.Action,
@@ -97,15 +75,44 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 		ResourceID:      ev.ResourceID,
 		Outcome:         ev.Outcome,
 		IPAddress:       ev.IPAddress,
-		PrevHash:        prevHash,
-		RedactedDetails: redacted,
+		RedactedDetails: redaction.RedactMap(ev.Details),
 	}
-	entry.EntryHash = computeEntryHash(entry)
 
-	if err := l.store.AppendAudit(ctx, entry); err != nil {
-		return nil, fmt.Errorf("appending audit entry: %w", err)
+	lock := &l.locks[maphash.String(l.seed, ev.TenantID)%uint64(len(l.locks))]
+	lock.Lock()
+	defer lock.Unlock()
+	for range 16 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entry.Timestamp = time.Now().UTC().Truncate(time.Microsecond)
+		entry.Sequence, entry.PrevHash = 1, "GENESIS"
+		latest, err := l.store.GetLatestAudit(ctx, ev.TenantID)
+		if err == nil && latest != nil {
+			entry.Sequence, entry.PrevHash = latest.Sequence+1, latest.EntryHash
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("reading latest audit entry: %w", err)
+		}
+		entry.EntryHash, err = computeEntryHash(entry)
+		if err != nil {
+			return nil, fmt.Errorf("encoding audit entry: %w", err)
+		}
+		err = l.store.AppendAudit(ctx, entry)
+		if !errors.Is(err, store.ErrConflict) {
+			if err != nil {
+				return nil, fmt.Errorf("appending audit entry: %w", err)
+			}
+			return entry, nil
+		}
 	}
-	return entry, nil
+	return nil, fmt.Errorf("appending audit entry after repeated contention: %w", store.ErrConflict)
+}
+
+// RecordBestEffort reports an audit failure for a mutation that has already committed.
+func (l *Logger) RecordBestEffort(ctx context.Context, ev Event) {
+	if _, err := l.Record(ctx, ev); err != nil {
+		slog.ErrorContext(ctx, "compliance audit write failed", "action", ev.Action)
+	}
 }
 
 // List returns audit entries filtered by f.
@@ -122,50 +129,60 @@ func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerifi
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
-	entries, err := l.store.ListAudit(ctx, store.Filter{TenantID: tenantID})
-	if err != nil {
-		return nil, err
-	}
-	res := &ChainVerification{
-		TenantID:   tenantID,
-		Valid:      true,
-		EntryCount: len(entries),
-	}
-	if len(entries) == 0 {
-		return res, nil
-	}
-
+	res := &ChainVerification{TenantID: tenantID, Valid: true}
 	expectedPrev := "GENESIS"
 	var expectedSeq int64 = 1
-	for _, e := range entries {
-		if e.Sequence != expectedSeq {
-			res.Valid = false
-			res.BrokenAtSequence = e.Sequence
+	err := store.WalkAudit(ctx, l.store, tenantID, func(e *store.AuditEntry) error {
+		res.EntryCount++
+		if !res.Valid {
+			return nil
+		}
+		switch {
+		case e.Sequence != expectedSeq:
 			res.Reason = fmt.Sprintf("expected sequence %d, got %d (possible deletion/reordering)", expectedSeq, e.Sequence)
-			return res, nil
+		case e.PrevHash != expectedPrev:
+			res.Reason = fmt.Sprintf("prev_hash mismatch at seq %d", e.Sequence)
+		default:
+			recomputed, err := computeEntryHash(e)
+			if err != nil || e.EntryHash != recomputed {
+				res.Reason = fmt.Sprintf("entry_hash tamper detected at seq %d", e.Sequence)
+			}
 		}
-		if e.PrevHash != expectedPrev {
+		if res.Reason != "" {
 			res.Valid = false
 			res.BrokenAtSequence = e.Sequence
-			res.Reason = fmt.Sprintf("prev_hash mismatch at seq %d: expected %s, got %s", e.Sequence, expectedPrev, e.PrevHash)
-			return res, nil
-		}
-		recomputed := computeEntryHash(e)
-		if e.EntryHash != recomputed {
-			res.Valid = false
-			res.BrokenAtSequence = e.Sequence
-			res.Reason = fmt.Sprintf("entry_hash tamper detected at seq %d", e.Sequence)
-			return res, nil
+			return nil
 		}
 		expectedPrev = e.EntryHash
 		expectedSeq++
 		res.HeadHash = e.EntryHash
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return res, nil
 }
 
-func computeEntryHash(e *store.AuditEntry) string {
-	detBytes, _ := json.Marshal(e.RedactedDetails)
+func computeEntryHash(e *store.AuditEntry) (string, error) {
+	switch e.HashVersion {
+	case 2:
+		entry := *e
+		entry.EntryHash = ""
+		entry.Timestamp = entry.Timestamp.UTC()
+		canonical, err := json.Marshal(entry)
+		if err != nil {
+			return "", err
+		}
+		return crypto.SHA256Hex(canonical), nil
+	case 0: // Legacy delimiter-based hash.
+	default:
+		return "", fmt.Errorf("unsupported audit hash version %d", e.HashVersion)
+	}
+	detBytes, err := json.Marshal(e.RedactedDetails)
+	if err != nil {
+		return "", err
+	}
 	canonical := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
 		e.Sequence,
 		e.ID,
@@ -180,5 +197,5 @@ func computeEntryHash(e *store.AuditEntry) string {
 		e.PrevHash,
 		string(detBytes),
 	)
-	return crypto.SHA256Hex([]byte(canonical))
+	return crypto.SHA256Hex([]byte(canonical)), nil
 }

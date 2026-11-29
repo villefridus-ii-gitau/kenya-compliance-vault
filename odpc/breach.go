@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 // breachRoleAliases and riskLevelAliases normalize risk/role labels. In
@@ -106,7 +106,7 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: req.TenantID, ActorID: req.ActorID, Action: "odpc.breach.reported",
 			ResourceType: "breach", ResourceID: inc.ID,
 			Details: map[string]any{"risk_level": inc.RiskLevel, "affected_count": inc.AffectedCount, "odpc_notify_by": inc.ODPCNotifyBy},
@@ -129,7 +129,7 @@ func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID st
 	}
 	if s.audit != nil {
 		within72h := !now.After(inc.ODPCNotifyBy)
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: tenantID, ActorID: actorID, Action: "odpc.breach.odpc_notified",
 			ResourceType: "breach", ResourceID: inc.ID,
 			Details: map[string]any{"within_72h_sla": within72h},
@@ -150,7 +150,7 @@ func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorI
 		return nil, err
 	}
 	if s.audit != nil {
-		_, _ = s.audit.Record(ctx, audit.Event{
+		s.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: tenantID, ActorID: actorID, Action: "odpc.breach.subjects_notified",
 			ResourceType: "breach", ResourceID: inc.ID,
 		})

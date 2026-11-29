@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 // Finding describes a single compliance gap or notice detected by RunReadinessCheck.

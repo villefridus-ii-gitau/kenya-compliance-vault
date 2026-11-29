@@ -10,15 +10,16 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/audit"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/storage"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/values"
+	"github.com/mwangigitau/kenya-compliance-vault/audit"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
 
 var (
@@ -29,6 +30,10 @@ var (
 	ErrOutOfOrderSigner = errors.New("signer cannot sign out of sequential order")
 	// ErrInvalidSigningToken is returned when a signer's token does not match the stored SHA-256 hash.
 	ErrInvalidSigningToken = errors.New("invalid or unauthorized signing token")
+	// ErrSignerVerificationFailed indicates the application did not verify the supplied proof.
+	ErrSignerVerificationFailed = errors.New("signer verification failed")
+	// ErrSignerVerificationUnavailable indicates a verifier is required but unconfigured.
+	ErrSignerVerificationUnavailable = errors.New("signer verification is not configured")
 )
 
 // ExcludedDocumentTypes lists categories barred from e-signature by KICA Section 83B.
@@ -145,6 +150,15 @@ type SignRequest struct {
 	UserAgent        string         `json:"user_agent,omitempty"`
 }
 
+// SignerChallenge identifies the exact signer and verification method for a proof.
+type SignerChallenge struct {
+	TenantID, EnvelopeID, SignerID, Method string
+}
+
+// SignerVerifier checks an OTP, PIN, or biometric proof using the host application's
+// verification service. A nil error means the host verified the proof.
+type SignerVerifier func(ctx context.Context, challenge SignerChallenge, proof string) error
+
 // Engine manages native self-hosted signing workflows and KICA §83P cryptographic sealing.
 type Engine struct {
 	store   store.Store
@@ -153,11 +167,17 @@ type Engine struct {
 	keyID   string
 	pubKey  ed25519.PublicKey
 	privKey ed25519.PrivateKey
+	verifySigner SignerVerifier
 }
 
 // NewEngine creates an e-signature Engine with the provided Ed25519 signing keys.
 // If privKey is nil, a fresh Ed25519 key pair is generated automatically.
 func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (*Engine, error) {
+	return NewEngineWithVerifier(st, blobs, aud, keyID, pub, priv, nil)
+}
+
+// NewEngineWithVerifier constructs an engine that can verify non-link signing proofs.
+func NewEngineWithVerifier(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey, verify SignerVerifier) (*Engine, error) {
 	if st == nil || blobs == nil {
 		return nil, fmt.Errorf("esign.Engine requires a store and a blob store")
 	}
@@ -174,6 +194,11 @@ func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID
 		if len(priv) != ed25519.PrivateKeySize {
 			return nil, fmt.Errorf("%w: private key is %d bytes, want %d", crypto.ErrInvalidSigningKey, len(priv), ed25519.PrivateKeySize)
 		}
+		canonical := ed25519.NewKeyFromSeed(priv.Seed())
+		if !bytes.Equal(priv, canonical) {
+			return nil, fmt.Errorf("%w: invalid private key encoding", crypto.ErrInvalidSigningKey)
+		}
+		priv = canonical
 		derived := priv.Public().(ed25519.PublicKey)
 		if len(pub) == 0 {
 			pub = derived
@@ -189,8 +214,9 @@ func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID
 		blobs:   blobs,
 		audit:   aud,
 		keyID:   keyID,
-		pubKey:  pub,
+		pubKey:  bytes.Clone(pub),
 		privKey: priv,
+		verifySigner: verify,
 	}, nil
 }
 
@@ -217,8 +243,11 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	if err != nil {
 		return nil, fmt.Errorf("resolving document %q: %w", req.DocumentID, err)
 	}
-	if doc.DisposedAt != nil {
+	if doc.DisposedAt != nil || doc.DisposalPending {
 		return nil, fmt.Errorf("cannot create envelope for disposed document %q", req.DocumentID)
+	}
+	if doc.TenantID != req.TenantID {
+		return nil, store.ErrNotFound
 	}
 
 	mode := req.RoutingMode
@@ -232,8 +261,8 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 		}
 		mode = store.RoutingMode(resolved)
 	}
-	if req.ExpiresDays < 0 {
-		return nil, fmt.Errorf("expires_days must not be negative (got %d)", req.ExpiresDays)
+	if req.ExpiresDays < 0 || req.ExpiresDays > 36500 {
+		return nil, fmt.Errorf("expires_days must be between 0 and 36500")
 	}
 
 	signers := make([]store.Signer, len(req.Signers))
@@ -264,12 +293,15 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 			}
 			s.VerificationMethod = resolved
 		}
-		s.Status = store.SignerPending
-		signers[i] = s
+		signers[i] = store.Signer{
+			ID: s.ID, Name: s.Name, Email: s.Email, Phone: s.Phone, Role: s.Role,
+			Order: s.Order, VerificationMethod: s.VerificationMethod, Status: store.SignerPending,
+		}
 	}
-	sort.Slice(signers, func(i, j int) bool { return signers[i].Order < signers[j].Order })
+	sort.SliceStable(signers, func(i, j int) bool { return signers[i].Order < signers[j].Order })
 
 	fields := make([]store.SignatureField, len(req.Fields))
+	fieldIDs := make(map[string]bool, len(req.Fields))
 	for i, f := range req.Fields {
 		fieldType, err := validFieldType(f.Type)
 		if err != nil {
@@ -282,13 +314,17 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 		if f.ID == "" {
 			f.ID = fmt.Sprintf("fld_%d", i+1)
 		}
+		if fieldIDs[f.ID] {
+			return nil, fmt.Errorf("duplicate field id %q", f.ID)
+		}
+		fieldIDs[f.ID] = true
 		fields[i] = f
 	}
 
 	now := time.Now().UTC()
 	var exp *time.Time
 	if req.ExpiresDays > 0 {
-		t := now.Add(time.Duration(req.ExpiresDays) * 24 * time.Hour)
+		t := now.AddDate(0, 0, req.ExpiresDays)
 		exp = &t
 	}
 
@@ -313,7 +349,7 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 		return nil, err
 	}
 	if e.audit != nil {
-		_, _ = e.audit.Record(ctx, audit.Event{
+		e.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: req.TenantID, ActorID: req.CreatedBy, Action: "esign.envelope.created",
 			ResourceType: "envelope", ResourceID: env.ID,
 			Details: map[string]any{"document_id": doc.ID, "routing_mode": mode, "signer_count": len(signers)},
@@ -344,6 +380,12 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 	if env.Status != store.EnvelopeDraft {
 		return nil, fmt.Errorf("envelope %q cannot be sent from status %q", envelopeID, env.Status)
 	}
+	if env.ExternalProvider != "" && env.ExternalProvider != "native" {
+		return nil, fmt.Errorf("envelope %q is managed by an external provider", env.ID)
+	}
+	if env.ExpiresAt != nil && !time.Now().Before(*env.ExpiresAt) {
+		return nil, fmt.Errorf("envelope %q has expired", env.ID)
+	}
 	// A record written by an older version (or imported from an external
 	// provider) can contain no signers. Indexing Signers[0] would panic here.
 	if len(env.Signers) == 0 {
@@ -365,12 +407,12 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 	}
 	env.Status = store.EnvelopeSent
 
-	if err := e.store.SaveEnvelope(ctx, env); err != nil {
+	if err := store.UpdateEnvelope(ctx, e.store, env); err != nil {
 		return nil, err
 	}
 	if e.audit != nil {
-		_, _ = e.audit.Record(ctx, audit.Event{
-			TenantID: tenantID, ActorID: actorID, Action: "esign.envelope.sent",
+		e.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: env.TenantID, ActorID: actorID, Action: "esign.envelope.sent",
 			ResourceType: "envelope", ResourceID: env.ID,
 		})
 	}
@@ -384,38 +426,9 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 	if err != nil {
 		return nil, err
 	}
-	if env.Status == store.EnvelopeCompleted || env.Status == store.EnvelopeDeclined || env.Status == store.EnvelopeVoided {
-		return nil, fmt.Errorf("envelope %q is already %s", env.ID, env.Status)
-	}
-	if env.ExpiresAt != nil && time.Now().UTC().After(*env.ExpiresAt) {
-		env.Status = store.EnvelopeExpired
-		_ = e.store.SaveEnvelope(ctx, env)
-		return nil, fmt.Errorf("envelope %q has expired", env.ID)
-	}
-
-	idx := -1
-	for i := range env.Signers {
-		if env.Signers[i].ID == req.SignerID {
-			idx = i
-			break
-		}
-	}
-	if idx == -1 {
-		return nil, fmt.Errorf("signer %q not found in envelope %q", req.SignerID, env.ID)
-	}
-	signer := &env.Signers[idx]
-	if signer.TokenHash == "" || !crypto.HashEqual(crypto.SHA256Hex([]byte(req.Token)), signer.TokenHash) {
-		return nil, ErrInvalidSigningToken
-	}
-	if signer.Status == store.SignerSigned {
-		return nil, fmt.Errorf("signer %q has already signed", signer.ID)
-	}
-	if env.RoutingMode == store.RoutingSequential && signer.Status != store.SignerActive && signer.Status != store.SignerViewed {
-		return nil, ErrOutOfOrderSigner
-	}
-	if (signer.VerificationMethod == "otp" || signer.VerificationMethod == "pin" || signer.VerificationMethod == "biometric") &&
-		strings.TrimSpace(req.VerificationCode) == "" {
-		return nil, fmt.Errorf("KICA §83P sole-control verification (%s) requires verification_code", signer.VerificationMethod)
+	signer, err := activeSigner(env, req.SignerID, req.Token)
+	if err != nil {
+		return nil, err
 	}
 
 	// Populate and validate required fields assigned to this signer
@@ -436,8 +449,26 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		}
 	}
 
+	switch signer.VerificationMethod {
+	case "", "link":
+	case "otp", "pin", "biometric":
+		if e.verifySigner == nil {
+			return nil, ErrSignerVerificationUnavailable
+		}
+		if strings.TrimSpace(req.VerificationCode) == "" {
+			return nil, fmt.Errorf("%w: %s requires verification_code", ErrSignerVerificationFailed, signer.VerificationMethod)
+		}
+		challenge := SignerChallenge{TenantID: env.TenantID, EnvelopeID: env.ID, SignerID: signer.ID, Method: signer.VerificationMethod}
+		if err := e.verifySigner(ctx, challenge, req.VerificationCode); err != nil {
+			return nil, ErrSignerVerificationFailed
+		}
+	default:
+		return nil, ErrSignerVerificationUnavailable
+	}
+
 	now := time.Now().UTC()
 	signer.Status = store.SignerSigned
+	signer.TokenHash = ""
 	signer.VerifiedAt = &now
 	signer.SignedAt = &now
 	signer.IPAddress = req.IPAddress
@@ -454,17 +485,7 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		}
 	}
 	if !allSigned && env.RoutingMode == store.RoutingSequential {
-		nextOrder := 1 << 30
-		for _, s := range env.Signers {
-			if s.Status == store.SignerPending && s.Order < nextOrder {
-				nextOrder = s.Order
-			}
-		}
-		for i := range env.Signers {
-			if env.Signers[i].Status == store.SignerPending && env.Signers[i].Order == nextOrder {
-				env.Signers[i].Status = store.SignerActive
-			}
-		}
+		activateNextSigners(env.Signers)
 	}
 
 	if allSigned {
@@ -479,7 +500,7 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		env.Status = store.EnvelopeInProgress
 	}
 
-	if err := e.store.SaveEnvelope(ctx, env); err != nil {
+	if err := store.UpdateEnvelope(ctx, e.store, env); err != nil {
 		return nil, err
 	}
 	if e.audit != nil {
@@ -487,13 +508,56 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		if allSigned {
 			action = "esign.envelope.completed"
 		}
-		_, _ = e.audit.Record(ctx, audit.Event{
-			TenantID: req.TenantID, ActorID: signer.ID, ActorRole: signer.Role, Action: action,
+		e.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: env.TenantID, ActorID: signer.ID, ActorRole: signer.Role, Action: action,
 			ResourceType: "envelope", ResourceID: env.ID, IPAddress: req.IPAddress,
 			Details: map[string]any{"signer_order": signer.Order, "completed": allSigned},
 		})
 	}
 	return env, nil
+}
+
+func activeSigner(env *store.Envelope, signerID, token string) (*store.Signer, error) {
+	if env.Status != store.EnvelopeSent && env.Status != store.EnvelopeInProgress {
+		return nil, fmt.Errorf("envelope %q cannot be signed or declined from status %q", env.ID, env.Status)
+	}
+	if env.ExpiresAt != nil && !time.Now().Before(*env.ExpiresAt) {
+		return nil, fmt.Errorf("envelope %q has expired", env.ID)
+	}
+	if env.ExternalProvider != "" && env.ExternalProvider != "native" {
+		return nil, fmt.Errorf("envelope %q is managed by an external provider", env.ID)
+	}
+	for i := range env.Signers {
+		signer := &env.Signers[i]
+		if signer.ID != signerID {
+			continue
+		}
+		if signer.TokenHash == "" || !crypto.HashEqual(crypto.SHA256Hex([]byte(token)), signer.TokenHash) {
+			return nil, ErrInvalidSigningToken
+		}
+		if signer.Status != store.SignerActive && signer.Status != store.SignerViewed {
+			return nil, ErrOutOfOrderSigner
+		}
+		return signer, nil
+	}
+	return nil, ErrInvalidSigningToken
+}
+
+func activateNextSigners(signers []store.Signer) {
+	nextOrder := math.MaxInt
+	for _, s := range signers {
+		if s.Status == store.SignerActive || s.Status == store.SignerViewed {
+			return
+		}
+		if s.Status == store.SignerPending {
+			nextOrder = min(nextOrder, s.Order)
+		}
+	}
+	for i := range signers {
+		if signers[i].Status == store.SignerPending && signers[i].Order == nextOrder {
+			signers[i].Status = store.SignerActive
+		}
+	}
 }
 
 // Decline marks the envelope declined by signerID with a recorded reason.
@@ -502,31 +566,25 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 	if err != nil {
 		return nil, err
 	}
-	idx := -1
-	for i := range env.Signers {
-		if env.Signers[i].ID == signerID {
-			idx = i
-			break
-		}
-	}
-	if idx == -1 {
-		return nil, fmt.Errorf("signer %q not found", signerID)
-	}
-	if !crypto.HashEqual(crypto.SHA256Hex([]byte(token)), env.Signers[idx].TokenHash) {
-		return nil, ErrInvalidSigningToken
+	signer, err := activeSigner(env, signerID, token)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now().UTC()
-	env.Signers[idx].Status = store.SignerDeclined
-	env.Signers[idx].DeclinedAt = &now
-	env.Signers[idx].DeclineReason = reason
+	signer.Status = store.SignerDeclined
+	signer.DeclinedAt = &now
+	signer.DeclineReason = reason
 	env.Status = store.EnvelopeDeclined
+	for i := range env.Signers {
+		env.Signers[i].TokenHash = ""
+	}
 
-	if err := e.store.SaveEnvelope(ctx, env); err != nil {
+	if err := store.UpdateEnvelope(ctx, e.store, env); err != nil {
 		return nil, err
 	}
 	if e.audit != nil {
-		_, _ = e.audit.Record(ctx, audit.Event{
-			TenantID: tenantID, ActorID: signerID, Action: "esign.envelope.declined",
+		e.audit.RecordBestEffort(ctx, audit.Event{
+			TenantID: env.TenantID, ActorID: signerID, Action: "esign.envelope.declined",
 			ResourceType: "envelope", ResourceID: env.ID, Details: map[string]any{"reason": reason},
 		})
 	}

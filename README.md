@@ -37,7 +37,7 @@ import (
     "context"
     "fmt"
 
-    cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+    cv "github.com/mwangigitau/kenya-compliance-vault"
 )
 
 func main() {

@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	_ "github.com/kenya-compliance-vault/kenya-compliance-vault/store/sql/drivers"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func TestNewRejectsMisspelledDatabaseProvider(t *testing.T) {

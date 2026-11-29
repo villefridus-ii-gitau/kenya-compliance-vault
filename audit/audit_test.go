@@ -2,16 +2,19 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store/nosql"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
 )
 
 func TestHashChainedAuditAndTamperDetection(t *testing.T) {
 	ctx := context.Background()
-	st := nosql.NewMemoryStore()
+	cs := nosql.NewMemoryCollectionStore()
+	st := nosql.NewStore("memory", cs)
 	logger := NewLogger(st)
 
 	e1, err := logger.Record(ctx, Event{
@@ -38,10 +41,24 @@ func TestHashChainedAuditAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected valid 2-entry chain, got %+v err=%v", ver, err)
 	}
 
-	// Simulate tampering with entry #1
+	// Simulate tampering with entry #1. AppendAudit now rejects duplicate
+	// sequences, so replace the stored document directly via the collection.
 	entries, _ := st.ListAudit(ctx, store.Filter{TenantID: "gck"})
-	entries[0].Action = "tampered.action"
-	_ = st.AppendAudit(ctx, entries[0])
+	key := fmt.Sprintf("%020d_%s", entries[0].Sequence, entries[0].ID)
+	oldRaw, err := cs.Get(ctx, "audit_log", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := *entries[0]
+	tampered.Action = "tampered.action"
+	updatedRaw, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped, err := cs.CompareAndSwap(ctx, "audit_log", key, oldRaw, updatedRaw)
+	if err != nil || !swapped {
+		t.Fatalf("failed to tamper with audit entry: swapped=%v err=%v", swapped, err)
+	}
 
 	verBad, err := logger.VerifyChain(ctx, "gck")
 	if err != nil || verBad.Valid || verBad.BrokenAtSequence != 1 {

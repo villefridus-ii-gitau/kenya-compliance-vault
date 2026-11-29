@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	cv "github.com/kenya-compliance-vault/kenya-compliance-vault"
+	cv "github.com/mwangigitau/kenya-compliance-vault"
 )
 
 // This test imports the module root exactly as an application would: no

@@ -2,13 +2,15 @@ package esign
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/crypto"
-	"github.com/kenya-compliance-vault/kenya-compliance-vault/store"
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
 // SealVerification describes the cryptographic integrity result for a completed Envelope.
@@ -32,24 +34,30 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 		return nil, err
 	}
 	docSHA := crypto.SHA256Hex(docBytes)
-	transcriptSHA := computeTranscriptHash(env)
-	payload := []byte(docSHA + "|" + transcriptSHA)
-	sig, err := crypto.SignEd25519Checked(e.privKey, payload)
+	if doc.TenantID != env.TenantID || docSHA != doc.SHA256 || docSHA != env.DocumentSHA256 || doc.DisposedAt != nil || doc.DisposalPending {
+		return nil, storage.ErrBlobTampered
+	}
+	transcriptSHA, err := computeTranscriptHash(env, 2)
 	if err != nil {
 		return nil, err
 	}
-
-	return &store.CryptographicSeal{
+	seal := &store.CryptographicSeal{
+		Version:        2,
 		Algorithm:      "Ed25519-SHA256",
 		KeyID:          e.keyID,
 		PublicKeyB64:   encodePubB64(e.pubKey),
 		DocumentSHA256: docSHA,
 		TranscriptSHA:  transcriptSHA,
-		SignatureB64:   sig,
 		SealedAt:       time.Now().UTC(),
 		KICACompliant:  true,
 		StandardRef:    "Kenya Information and Communications Act (KICA) §83P",
-	}, nil
+	}
+	payload, err := sealPayload(seal)
+	if err != nil {
+		return nil, err
+	}
+	seal.SignatureB64, err = crypto.SignEd25519Checked(e.privKey, payload)
+	return seal, err
 }
 
 // VerifySeal re-reads the encrypted document blob, recomputes the signing transcript
@@ -59,32 +67,39 @@ func (e *Engine) VerifySeal(ctx context.Context, tenantID, envelopeID string) (*
 	if err != nil {
 		return nil, err
 	}
-	res := &SealVerification{EnvelopeID: envelopeID}
+	return e.verifySeal(ctx, env), nil
+}
+
+func (e *Engine) verifySeal(ctx context.Context, env *store.Envelope) *SealVerification {
+	res := &SealVerification{EnvelopeID: env.ID}
 	if env.Seal == nil {
 		res.Reason = "envelope is not sealed yet"
-		return res, nil
+		return res
 	}
 
 	doc, err := e.store.GetDocument(ctx, env.TenantID, env.DocumentID)
 	if err != nil {
-		res.Reason = fmt.Sprintf("document lookup failed: %v", err)
-		return res, nil
+		res.Reason = "document lookup failed"
+		return res
 	}
 	docBytes, err := e.blobs.Get(ctx, doc.BlobKey)
 	if err != nil {
-		res.Reason = fmt.Sprintf("document blob integrity check failed: %v", err)
-		return res, nil
+		res.Reason = "document blob integrity check failed"
+		return res
 	}
 	actualDocSHA := crypto.SHA256Hex(docBytes)
-	res.DocumentMatch = actualDocSHA == env.Seal.DocumentSHA256 && actualDocSHA == env.DocumentSHA256
+	res.DocumentMatch = doc.TenantID == env.TenantID && actualDocSHA == doc.SHA256 &&
+		actualDocSHA == env.Seal.DocumentSHA256 && actualDocSHA == env.DocumentSHA256
 
-	actualTranscript := computeTranscriptHash(env)
-	res.TranscriptMatch = actualTranscript == env.Seal.TranscriptSHA
+	actualTranscript, hashErr := computeTranscriptHash(env, env.Seal.Version)
+	res.TranscriptMatch = hashErr == nil && actualTranscript == env.Seal.TranscriptSHA
 
-	payload := []byte(actualDocSHA + "|" + actualTranscript)
-	res.SignatureValid = crypto.VerifyEd25519(e.pubKey, payload, env.Seal.SignatureB64)
-	res.KICACompliant = env.Seal.KICACompliant
-	res.Valid = res.DocumentMatch && res.TranscriptMatch && res.SignatureValid
+	proof := *env.Seal
+	proof.DocumentSHA256, proof.TranscriptSHA = actualDocSHA, actualTranscript
+	payload, err := sealPayload(&proof)
+	res.SignatureValid = err == nil && crypto.VerifyEd25519(e.pubKey, payload, env.Seal.SignatureB64)
+	res.Valid = env.Status == store.EnvelopeCompleted && res.DocumentMatch && res.TranscriptMatch && res.SignatureValid
+	res.KICACompliant = res.Valid && env.Seal.KICACompliant
 
 	if !res.Valid {
 		switch {
@@ -92,11 +107,13 @@ func (e *Engine) VerifySeal(ctx context.Context, tenantID, envelopeID string) (*
 			res.Reason = "document SHA-256 mismatch (document altered after sealing)"
 		case !res.TranscriptMatch:
 			res.Reason = "signing transcript SHA-256 mismatch (signer record tampered)"
+		case env.Status != store.EnvelopeCompleted:
+			res.Reason = "envelope is not completed"
 		default:
 			res.Reason = "Ed25519 seal signature invalid"
 		}
 	}
-	return res, nil
+	return res
 }
 
 // GetCertificate returns a KICA §83P completion certificate summarizing the sealed envelope.
@@ -105,10 +122,7 @@ func (e *Engine) GetCertificate(ctx context.Context, tenantID, envelopeID string
 	if err != nil {
 		return nil, err
 	}
-	ver, err := e.VerifySeal(ctx, tenantID, envelopeID)
-	if err != nil {
-		return nil, err
-	}
+	ver := e.verifySeal(ctx, env)
 	signerSummary := make([]map[string]any, 0, len(env.Signers))
 	for _, s := range env.Signers {
 		signerSummary = append(signerSummary, map[string]any{
@@ -136,7 +150,38 @@ func (e *Engine) GetCertificate(ctx context.Context, tenantID, envelopeID string
 	}, nil
 }
 
-func computeTranscriptHash(env *store.Envelope) string {
+func sealPayload(seal *store.CryptographicSeal) ([]byte, error) {
+	switch seal.Version {
+	case 0:
+		return []byte(seal.DocumentSHA256 + "|" + seal.TranscriptSHA), nil
+	case 2:
+		payload := *seal
+		payload.SignatureB64 = ""
+		return json.Marshal(payload)
+	default:
+		return nil, fmt.Errorf("unsupported seal version %d", seal.Version)
+	}
+}
+
+func computeTranscriptHash(env *store.Envelope, version int) (string, error) {
+	switch version {
+	case 2:
+		transcript := *env
+		transcript.Seal = nil
+		transcript.Revision = 0
+		encoded, err := json.Marshal(transcript)
+		if err != nil {
+			return "", err
+		}
+		return crypto.SHA256Hex(encoded), nil
+	case 0:
+		return computeLegacyTranscriptHash(env), nil
+	default:
+		return "", fmt.Errorf("unsupported seal version %d", version)
+	}
+}
+
+func computeLegacyTranscriptHash(env *store.Envelope) string {
 	lines := make([]string, 0, len(env.Signers))
 	sorted := append([]store.Signer(nil), env.Signers...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
