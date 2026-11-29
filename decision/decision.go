@@ -1,0 +1,208 @@
+// Package decision implements fail-closed compliance decisions.
+//
+// Every gate must pass. A gate error, a missing verifier, or an expired
+// attestation denies the operation and records a machine-readable reason;
+// results are never collapsed into a fuzzy score. This mirrors the safety
+// model of a hardware-backed verifier factory without requiring MicroVMs.
+package decision
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Outcome is the terminal result of a decision.
+type Outcome string
+
+const (
+	Approved    Outcome = "APPROVED"
+	Denied      Outcome = "DENIED"
+	NeedsReview Outcome = "NEEDS_REVIEW"
+)
+
+// Severity of a decision reason.
+type Severity string
+
+const (
+	SeverityLow      Severity = "LOW"
+	SeverityMedium   Severity = "MEDIUM"
+	SeverityHigh     Severity = "HIGH"
+	SeverityCritical Severity = "CRITICAL"
+)
+
+// Reason explains a gate result in a form SDK consumers can switch on.
+type Reason struct {
+	Code     string   `json:"code"`
+	Severity Severity `json:"severity"`
+	Message  string   `json:"message"`
+}
+
+// Attestation is a minimal, claim-scoped piece of evidence. Sensitive values
+// stay in the vault; only the claim name, issuer and reference are recorded.
+type Attestation struct {
+	Kind        string
+	Issuer      string
+	Reference   string
+	SubjectID   string
+	CollectedAt time.Time
+	ExpiresAt   time.Time
+	Valid       bool
+}
+
+// Input is the evidence available for one decision.
+type Input struct {
+	TenantID  string
+	SubjectID string
+	Operation string
+	Evidence  []Attestation
+}
+
+// Gate is one required control.
+type Gate interface {
+	Name() string
+	Evaluate(ctx context.Context, in Input) (passed bool, reasons []Reason, err error)
+}
+
+// GateFunc adapts a function to Gate.
+type GateFunc struct {
+	NameValue string
+	Fn        func(context.Context, Input) (bool, []Reason, error)
+}
+
+func (g GateFunc) Name() string { return g.NameValue }
+func (g GateFunc) Evaluate(ctx context.Context, in Input) (bool, []Reason, error) {
+	return g.Fn(ctx, in)
+}
+
+// GateResult records the outcome and reasons of one gate.
+type GateResult struct {
+	Gate    string   `json:"gate"`
+	Passed  bool     `json:"passed"`
+	Reasons []Reason `json:"reasons,omitempty"`
+}
+
+// Result is the complete, auditable decision.
+type Result struct {
+	Outcome     Outcome      `json:"outcome"`
+	Operation   string       `json:"operation"`
+	TenantID    string       `json:"tenant_id"`
+	SubjectID   string       `json:"subject_id"`
+	Gates       []GateResult `json:"gates"`
+	Reasons     []Reason     `json:"reasons,omitempty"`
+	EvaluatedAt time.Time    `json:"evaluated_at"`
+}
+
+// Passed returns true only when the decision was approved.
+func (r Result) Passed() bool { return r.Outcome == Approved }
+
+// Engine evaluates all gates. An empty engine denies (fail closed).
+type Engine struct {
+	gates []Gate
+	now   func() time.Time
+}
+
+// New creates an engine. Gate names must be unique so results are unambiguous.
+func New(gates ...Gate) (*Engine, error) {
+	seen := make(map[string]bool, len(gates))
+	for _, gate := range gates {
+		if gate == nil || gate.Name() == "" {
+			return nil, errors.New("decision gate requires a name")
+		}
+		if seen[gate.Name()] {
+			return nil, errors.New("duplicate decision gate: " + gate.Name())
+		}
+		seen[gate.Name()] = true
+	}
+	return &Engine{gates: append([]Gate(nil), gates...), now: time.Now}, nil
+}
+
+// Decide runs every gate. A gate error or a failed gate denies the operation.
+func (e *Engine) Decide(ctx context.Context, in Input) Result {
+	result := Result{
+		Outcome:     Denied,
+		Operation:   in.Operation,
+		TenantID:    in.TenantID,
+		SubjectID:   in.SubjectID,
+		Gates:       make([]GateResult, 0, len(e.gates)),
+		EvaluatedAt: e.now(),
+	}
+	allPassed := len(e.gates) > 0
+	for _, gate := range e.gates {
+		passed, reasons, err := gate.Evaluate(ctx, in)
+		if err != nil {
+			passed = false
+			reasons = append(reasons, Reason{
+				Code: "GATE_ERROR", Severity: SeverityCritical,
+				Message: gate.Name() + ": " + err.Error(),
+			})
+		}
+		if !passed && len(reasons) == 0 {
+			reasons = []Reason{{Code: "GATE_FAILED", Severity: SeverityHigh, Message: gate.Name() + " did not pass"}}
+		}
+		result.Gates = append(result.Gates, GateResult{Gate: gate.Name(), Passed: passed, Reasons: reasons})
+		result.Reasons = append(result.Reasons, reasons...)
+		if !passed {
+			allPassed = false
+		}
+	}
+	if allPassed {
+		result.Outcome = Approved
+	}
+	return result
+}
+
+// EvidenceGate requires named, valid, unexpired attestations for the subject.
+type EvidenceGate struct {
+	name     string
+	required []string
+	now      func() time.Time
+}
+
+// NewEvidenceGate creates a gate that requires all listed evidence kinds.
+func NewEvidenceGate(name string, required ...string) (*EvidenceGate, error) {
+	if name == "" || len(required) == 0 {
+		return nil, errors.New("evidence gate requires a name and at least one kind")
+	}
+	return &EvidenceGate{name: name, required: append([]string(nil), required...), now: time.Now}, nil
+}
+
+// Name implements Gate.
+func (g *EvidenceGate) Name() string { return g.name }
+
+// Evaluate implements Gate.
+func (g *EvidenceGate) Evaluate(_ context.Context, in Input) (bool, []Reason, error) {
+	if in.TenantID == "" || in.SubjectID == "" {
+		return false, []Reason{{Code: "MISSING_IDENTITY", Severity: SeverityCritical,
+			Message: "tenant and subject must be bound"}}, nil
+	}
+	now := g.now()
+	var reasons []Reason
+	for _, kind := range g.required {
+		for _, att := range in.Evidence {
+			if att.Kind != kind {
+				continue
+			}
+			if att.SubjectID != "" && att.SubjectID != in.SubjectID {
+				reasons = append(reasons, Reason{Code: "EVIDENCE_SUBJECT_MISMATCH", Severity: SeverityCritical,
+					Message: kind + " belongs to another subject"})
+				continue
+			}
+			if !att.Valid {
+				reasons = append(reasons, Reason{Code: "EVIDENCE_INVALID", Severity: SeverityHigh,
+					Message: kind + " is not valid"})
+				continue
+			}
+			if !att.ExpiresAt.IsZero() && !now.Before(att.ExpiresAt) {
+				reasons = append(reasons, Reason{Code: "EVIDENCE_EXPIRED", Severity: SeverityHigh,
+					Message: kind + " expired"})
+				continue
+			}
+			goto nextKind
+		}
+		reasons = append(reasons, Reason{Code: "EVIDENCE_MISSING", Severity: SeverityHigh,
+			Message: kind + " was not supplied"})
+	nextKind:
+	}
+	return len(reasons) == 0, reasons, nil
+}
