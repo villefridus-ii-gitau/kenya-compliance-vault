@@ -179,7 +179,7 @@ func TestAPIEndpointsMountAndSmart404(t *testing.T) {
 	storedDoc, _ := v.Store.GetDocument(context.Background(), "gck", docID)
 	extEnv, err := v.SignuDoc.SendToSignuDoc(context.Background(), "gck", storedDoc, pdfBytes, "External Contract", "contract", []store.Signer{
 		{ID: "s1", Name: "Signer 1", Email: "s1@example.ke", Order: 1},
-	}, nil, "coord")
+	}, []store.SignatureField{{Type: store.FieldSignature, SignerID: "s1", Page: 1, Width: 0.2, Height: 0.1}}, "coord")
 	if err != nil {
 		t.Fatalf("SendToSignuDoc failed: %v", err)
 	}

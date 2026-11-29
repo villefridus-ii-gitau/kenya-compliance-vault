@@ -3,6 +3,9 @@ package store_test
 import (
 	"context"
 	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -36,6 +39,9 @@ func runStoreConformance(t *testing.T, st store.Store) {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate (%s): %v", st.DriverInfo(), err)
 	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("repeating migration (%s): %v", st.DriverInfo(), err)
+	}
 
 	now := time.Now().UTC()
 	doc := &store.Document{
@@ -50,6 +56,29 @@ func runStoreConformance(t *testing.T, st store.Store) {
 	if err != nil || gotDoc.FileName != "consent.pdf" {
 		t.Fatalf("GetDocument: got=%+v err=%v", gotDoc, err)
 	}
+	for _, tenantID := range []string{"", "GCK", "gck "} {
+		if _, err := st.GetDocument(ctx, tenantID, doc.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("GetDocument allowed tenant %q to read %q: %v", tenantID, doc.TenantID, err)
+		}
+	}
+	legacy := &store.Document{ID: "legacy", FileName: "legacy.pdf"}
+	if err := st.SaveDocument(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetDocument(ctx, "", legacy.ID); err != nil {
+		t.Fatalf("GetDocument could not read legacy empty tenant: %v", err)
+	}
+	if list, err := st.ListDocuments(ctx, store.Filter{ExactTenant: true}); err != nil || len(list) != 1 || list[0].ID != legacy.ID {
+		t.Fatalf("exact empty-tenant list = %+v, %v", list, err)
+	}
+	stale := *gotDoc
+	gotDoc.LegalHold = true
+	if err := store.UpdateDocument(ctx, st, gotDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateDocument(ctx, st, &stale); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale document update = %v", err)
+	}
 
 	env := &store.Envelope{
 		ID: "env_1", TenantID: "gck", DocumentID: "doc_1", DocumentSHA256: "abc",
@@ -61,6 +90,14 @@ func runStoreConformance(t *testing.T, st store.Store) {
 	}
 	if gotExt, err := st.GetEnvelopeByExternalID(ctx, "ext_sd_1"); err != nil || gotExt.ID != "env_1" {
 		t.Fatalf("GetEnvelopeByExternalID: got=%+v err=%v", gotExt, err)
+	}
+	duplicate := *env
+	duplicate.ID, duplicate.TenantID = "env_2", "another"
+	if err := st.SaveEnvelope(ctx, &duplicate); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetEnvelopeByExternalID(ctx, env.ExternalID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("ambiguous external reference = %v", err)
 	}
 
 	if err := st.SaveConsent(ctx, &store.ConsentRecord{
@@ -84,6 +121,53 @@ func runStoreConformance(t *testing.T, st store.Store) {
 	latest, err := st.GetLatestAudit(ctx, "gck")
 	if err != nil || latest.Sequence != 1 {
 		t.Fatalf("GetLatestAudit: latest=%+v err=%v", latest, err)
+	}
+	other := *latest
+	other.ID, other.TenantID = "aud_2", "GCK"
+	if err := st.AppendAudit(ctx, &other); err != nil {
+		t.Fatalf("separate audit tenant with a different case: %v", err)
+	}
+	other.ID = "aud_3"
+	if err := st.AppendAudit(ctx, &other); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate audit sequence = %v", err)
+	}
+}
+
+func TestExternalSQLStoreConformance(t *testing.T) {
+	for _, target := range []struct {
+		dialect sqlstore.Dialect
+		dsnEnv  string
+	}{
+		{sqlstore.DialectPostgres, "KCV_TEST_POSTGRES_DSN"},
+		{sqlstore.DialectMySQL, "KCV_TEST_MYSQL_DSN"},
+	} {
+		t.Run(string(target.dialect), func(t *testing.T) {
+			dsn := os.Getenv(target.dsnEnv)
+			if dsn == "" {
+				t.Skipf("set %s to a disposable database", target.dsnEnv)
+			}
+			prefix := fmt.Sprintf("kcvtest_%x_", time.Now().UnixNano())
+			st, err := sqlstore.Open(target.dialect, dsn, sqlstore.Options{TablePrefix: prefix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				defer st.Close()
+				for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses", "audit_log"} {
+					if _, err := st.DB().Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
+						t.Errorf("cleaning up %s%s: %v", prefix, table, err)
+					}
+				}
+			})
+			if target.dialect == sqlstore.DialectMySQL {
+				// Exercise upgrades from the case-insensitive VARCHAR tenant column.
+				ddl := "CREATE TABLE " + prefix + "audit_log (id VARCHAR(128) PRIMARY KEY, seq BIGINT NOT NULL, tenant_id VARCHAR(128), payload LONGTEXT NOT NULL, UNIQUE KEY " + prefix + "audit_tenant_seq (tenant_id, seq)) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
+				if _, err := st.DB().Exec(ddl); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runStoreConformance(t, st)
+		})
 	}
 }
 

@@ -1,126 +1,113 @@
-# Security and production checklist
+# Security and production deployment
 
-This page explains how to deploy the library safely. It assumes you have read
-[Getting started](getting-started.md) and [Architecture](architecture.md).
+## Authenticate HTTP requests
 
-## 1. There is no built-in authentication
+Mount the API with `RequireIdentity: true` and wrap it in middleware that
+authenticates the caller and authorizes the operation. Bind the tenant and
+actor from the authenticated principal with `cv.WithIdentity`.
 
-The HTTP server (`api.Server`) has **no authentication or authorisation**. Any
-caller who can reach it can upload documents, grant consent, sign envelopes and
-read audit entries. Before exposing it:
+```go
+mux := http.NewServeMux()
+_, err := cv.Mount(mux, v, cv.MountOptions{
+    Prefix: "/api/compliance",
+    RequireIdentity: true,
+})
+if err != nil {
+    return err
+}
 
-- Put it behind your own auth middleware, API gateway or reverse proxy.
-- Terminate TLS in front of it (always use HTTPS for signing links).
-- Restrict network access to trusted services where possible.
-- Add rate limiting at the proxy; the library only limits body size.
+handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    // Implement authorize in the host application. Check action and record
+    // permissions as well as tenant membership.
+    tenantID, actorID, allowed := authorize(r)
+    if !allowed {
+        http.Error(w, "access denied", http.StatusForbidden)
+        return
+    }
+    mux.ServeHTTP(w, r.WithContext(cv.WithIdentity(r.Context(), tenantID, actorID)))
+})
+```
 
-`Mount(mux, v, MountOptions{Prefix: "/api/compliance"})` lets you mount the
-handlers inside an already-authenticated router.
+Use the wrapped handler as the integration entry point. Protected routes
+return `401` without a valid identity and `403` when a request supplies a
+different tenant. Trusted actor IDs take precedence over caller-supplied IDs.
+The mount exposes health, the route catalogue, the UI, and HMAC-authenticated
+webhooks to the surrounding host policy.
 
-## 2. Encryption keys
+- Serve the API and signing pages over HTTPS. Configure HTTP timeouts,
+  request concurrency and rate limits at the gateway.
+- Apply CSRF protection when a browser authenticates with cookies. Authorize
+  document downloads, portability exports, signing-token issuance, and
+  administrative operations individually.
+- The CLI listens on `127.0.0.1:8090` by default. Use an authenticated gateway
+  for remote clients and restrict access to the listener. Non-loopback
+  listeners require `--allow-remote`.
 
-- `Config.EncryptionKey` must be exactly 32 bytes. If omitted, a random key is
-  generated **per process**; restarting loses access to all blobs.
-- Load the key from a secret manager or KMS at startup. Do not commit it or log
-  it. Keep a secure backup: losing it makes documents unrecoverable.
-- Key rotation requires re-encrypting blobs (read with the old key, write with
-  the new one); the library does not rotate automatically.
-- Blobs are AES-256-GCM with a fresh random nonce each time, plus a plaintext
-  SHA-256 sidecar checked on every read. A mismatch returns
-  `storage.ErrBlobTampered`.
+## Persist keys and data
 
-## 3. Signing keys and seals
+- Load a 32-byte AES key and an Ed25519 private key from your secret manager.
+  `Config.BlobDir` requires an explicit AES key. `Config.SigningPrivKey` can
+  be supplied on its own and the engine derives the public key. Keep both
+  keys available after restart and in your recovery procedure.
+- Back up the SQL data and encrypted blobs together and practise restoring
+  both. The SQL records contain document and signer metadata, consent evidence,
+  and audit fields. Apply database and backup encryption and limit access to
+  those records.
+- Built-in vault blobs use AES-256-GCM with random nonces and a plaintext SHA-256
+  digest. Local storage writes the digest and encrypted bytes in one file.
+  Reads support files with legacy `.sha256` sidecars. Treat
+  `storage.ErrBlobTampered` as an integrity incident.
+- Rotate the AES key through a controlled re-encryption of existing blobs.
+  Verification of old seals requires the public key used to create them.
+  Preserve the signing key material and verify old seals before changing keys.
+- Run migrations with a schema-owner account and use a restricted runtime role
+  where possible. An upgrade on MySQL or MariaDB converts the audit tenant
+  column and adds indexes. Schedule the migration for a maintenance window on
+  large databases.
 
-- Supply an Ed25519 key pair via `SigningPrivKey`/`SigningPubKey`, or supply only
-  the private key and let the library derive the public key.
-- A malformed key or a public key that does not match the private key is
-  rejected at `vault.New` so seals cannot be created with unusable keys.
-- Keep the private key secret and stable. `VerifySeal` uses the engine's public
-  key; replacing the key makes previously created seals unverifiable.
-- The seal covers the document hash and a transcript of signer records. Any
-  post-signing change to the document or signer data is detected.
+## Protect signing and webhooks
 
-## 4. Signing tokens and links
+- Treat signer tokens as bearer credentials. `SendEnvelope` returns plaintext
+  tokens once and sets a seven-day expiry when the draft has no explicit
+  deadline. Deliver them over HTTPS, use short expiry for sensitive workflows,
+  and keep tokens out of logs and analytics. The signer application controls
+  delivery and access to the document.
+- For `otp`, `pin`, or `biometric`, supply `Config.VerifySigner` and validate
+  the proof against the exact tenant, envelope, signer and method. Treat
+  verification data as sensitive and apply retry and replay controls at the
+  verifier. If the workflow runs in parallel, account for HTTP `409` when a
+  competing signer commits first.
+- `VerifySeal` validates the document, signing transcript, and signature
+  against the engine's trusted public key. The host application assesses the
+  signer identity, control of signature creation, and the applicable legal
+  requirements. [KICA sections 83O–83P](https://new.kenyalaw.org/akn/ke/act/1998/2/eng%402017-05-04/source)
+- Configure `SignuDocConfig.BaseURL` from trusted configuration and set
+  `WebhookSecret` to a high-entropy secret. The webhook verifies the raw body
+  with HMAC-SHA256. Keep the body and signature out of logs, and use network
+  restrictions and replay controls appropriate to your provider. An ambiguous
+  external envelope ID returns a conflict.
 
-- `SendEnvelope` returns plaintext tokens **once**. Store them only as long as
-  needed to deliver the link, in an encrypted/access-controlled store.
-- A token is a bearer credential: possession allows signing as that signer.
-  Use HTTPS, short `expires_days`, and never put tokens in logs, analytics or
-  long-lived URLs in email subject lines.
-- For stronger sole control use `otp`, `pin` or `biometric`; `Sign` then requires
-  `verification_code`. The library does not deliver that code — your app must.
-- Use `sequential` routing when ordering matters. `parallel` allows all signers
-  to sign at any time.
-- The library does not send email/SMS or host the signer page. Your
-  recipient-facing page should apply your own authentication before accepting a
-  token wherever possible.
+## Verify tenant data and audit continuity
 
-## 5. Webhooks
+Item lookups match tenant IDs exactly. The empty ID can address legacy
+empty-tenant data through Go. An empty `store.Filter.TenantID` in a list is a
+cross-tenant query unless `ExactTenant` is set. Use explicit tenant filters in
+the host application. The HTTP API requires a tenant on scoped endpoints.
 
-- Configure `SignuDocConfig.WebhookSecret`. With no secret, webhooks return
-  `503` and cannot change envelope state (fail-closed).
-- Verify against the **exact raw body bytes**; the SDK/CLI helpers accept raw
-  hex, `sha256=<hex>`, `SHA256=<hex>` and `sha256:<hex>` header forms.
-- Restrict the webhook source at your proxy (IP allow-list) and use HTTPS.
-- HMAC proves authenticity, not freshness. If replay is a concern for your
-  workflow, deduplicate by event ID/envelope state in your own layer.
-- Unknown events, unknown signer IDs and bad signatures are rejected.
+The audit logger redacts sensitive keys and common Kenyan identifiers in
+`Details`. Keep unnecessary personal data out of actor fields, opaque
+identifiers, metadata and free text. Mutation events are recorded after the
+main write and audit failures are logged as `compliance audit write failed`.
+Monitor these messages alongside application and database metrics.
 
-## 6. Tenant isolation and data access
+Run `Audit.VerifyChain(ctx, tenantID)` regularly. Save the verified sequence
+count and head hash in an independently protected system and check later
+verifications against that checkpoint. This adds detection of tail truncation
+and rewrites that could otherwise leave the retained chain internally
+consistent. Put the audit store under separate permissions if you need
+append-only retention.
 
-- Always set `tenant_id`. When it is empty, `Get*` calls skip the tenant filter
-  and list calls return all tenants — acceptable only for single-tenant demos.
-- Use a distinct tenant per customer/department; the audit chain, consent
-  checks, readiness and DSAR deadlines are all scoped to it.
-- Use a `TablePrefix` or dedicated schema in shared databases so compliance
-  tables cannot collide with application tables.
-- Consider `AuditDBDSN`/`SplitStore` so the audit log lives in an append-only or
-  WORM database. Deleting or reordering audit rows breaks the chain and is
-  detected by `VerifyChain`.
-
-## 7. Redaction limitations
-
-- Audit `Details` are redacted before hashing and storage. Patterns cover
-  Kenyan phones, emails, KRA PINs, 8-digit national IDs and many sensitive keys
-  (with spelling variants), but no redactor is exhaustive.
-- Document `Metadata`, envelope `Metadata`, titles and descriptions are stored
-  as supplied. Avoid putting unnecessary PII in them, or redact before passing.
-- Do not rely on redaction as a substitute for access control or encryption.
-
-## 8. Input and transport limits
-
-- HTTP bodies are capped at 32 MiB (`MaxRequestBodyBytes`) and direct uploads at
-  32 MiB (`MaxDocumentBytes`/`storage.MaxBlobBytes`).
-- Malformed JSON with trailing data is rejected; invalid `days` values, wildcard
-  mount prefixes and stray CLI arguments are refused.
-- SDKs validate base URLs, identifiers, enum values, document sizes and URL path
-  escaping locally. Configure `SignuDocConfig.BaseURL` from trusted config — an
-  attacker-controlled URL could turn dispatch into SSRF.
-
-## 9. Monitoring and verification
-
-- Run `v.Audit.VerifyChain(ctx, tenantID)` on a schedule and alert on
-  `valid: false`.
-- Run `v.Readiness.Check(ctx, tenantID)` or CLI `compliance-check` regularly;
-  exit code `2` means non-compliant.
-- Run the CLI `verify` suite after deployments to check the full pipeline
-  (health, consent guard, upload, KICA exclusion, signing, seal, transfer,
-  audit chain, readiness).
-- Monitor seal verification failures and blob integrity failures as security
-  events.
-
-## 10. Production checklist
-
-- [ ] Persistent 32-byte `EncryptionKey` from a secret manager, with backup.
-- [ ] Ed25519 signing key pair stored securely; public key kept stable.
-- [ ] Dedicated or prefixed compliance tables; migrations run deliberately.
-- [ ] `AutoMigrate` decided (on for simple deployments, off for managed schema).
-- [ ] `BlobDir` on durable storage with restrictive filesystem permissions.
-- [ ] `WebhookSecret` configured if SignuDoc is used; webhook source restricted.
-- [ ] Authentication/TLS in front of the HTTP API.
-- [ ] Meaningful `tenant_id` and `actor_id` on every operation.
-- [ ] Document classification set correctly (especially `sensitive_health`).
-- [ ] Expiry/retention policies and legal-hold procedures defined.
-- [ ] Scheduled audit-chain verification and readiness checks.
-- [ ] Signing-token delivery built with short-lived, HTTPS-only links.
-- [ ] Full test suite passing in CI (`go vet`, race tests, TS and Python suites).
+Exercise the verification suite against disposable data or use
+`POST /v1/verify/run` for an isolated in-memory check. Monitor the readiness
+findings, blob integrity failures and seal verification failures in
+production.

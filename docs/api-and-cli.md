@@ -5,10 +5,13 @@ command-line tool. Read [Concepts](concepts.md) first if a term is unfamiliar.
 
 ## Before you start
 
-- The API has **no authentication**. Put it behind your own auth middleware or
-  reverse proxy. Do not expose it directly to the internet.
+- In a host Go service, set `RequireIdentity: true` and bind tenant and actor
+  IDs with `cv.WithIdentity` after authorization. The standalone CLI needs an
+  authenticated gateway for remote clients. [Production deployment](security.md)
 - All request bodies are limited to **32 MiB** (`MaxRequestBodyBytes`). A larger
-  body returns `413` with `{"error":"request body too large"}`.
+  body returns `413` with `{"error":"request body too large"}`. JSON uploads
+  fit slightly less than 24 MiB of binary data because of base64 and metadata.
+  SignuDoc webhook bodies have a 1 MiB limit.
 - Direct `UploadDocument` calls are limited to the same **32 MiB**
   (`MaxDocumentBytes`); oversized input returns `ErrDocumentTooLarge`.
 - Errors are JSON objects: `{"error":"message"}`. A `404` for an unknown path
@@ -17,22 +20,25 @@ command-line tool. Read [Concepts](concepts.md) first if a term is unfamiliar.
 - All examples below assume the server is mounted at `/` (default). If you used
   `Mount(mux, v, MountOptions{Prefix: "/api/compliance"})`, prepend that prefix.
 - `tenant_id` is supplied as a query parameter on GET requests and in the JSON
-  body on POST requests unless noted otherwise.
+  body on POST requests unless middleware supplies the identity. A supplied
+  tenant must match the bound identity. Collection lists take `limit` (default
+  100, max 500) and `offset` (default 0).
 
 ## Starting the server
 
 ```bash
 go build -o bin/kenya-compliance-vault ./cli
-./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
-curl http://localhost:8090/health
-curl http://localhost:8090/v1/routes?category=esign
+./bin/kenya-compliance-vault serve --db-dialect memory
+curl http://127.0.0.1:8090/health
+curl 'http://127.0.0.1:8090/v1/routes?category=esign'
 ```
 
 In Go:
 
 ```go
-srv := api.NewServer(v)          // standalone handler
-_, err := cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
+_, err := cv.Mount(mux, v, cv.MountOptions{
+    Prefix: "/api/compliance", RequireIdentity: true,
+})
 ```
 
 ---
@@ -107,7 +113,7 @@ Legal hold returns `200` or `404`. Dispose returns `200`, `400`, or `409` with
 | `POST` | `/v1/envelopes/{id}/send` | Issue tokens. Body: `tenant_id`, `actor_id` |
 | `POST` | `/v1/envelopes/{id}/sign` | Submit signature |
 | `POST` | `/v1/envelopes/{id}/decline` | Body: `tenant_id`, `signer_id`, `token`, `reason` |
-| `GET` | `/v1/envelopes/{id}/certificate` | KICA §83P certificate |
+| `GET` | `/v1/envelopes/{id}/certificate` | Envelope evidence and seal verification result |
 | `GET` | `/v1/envelopes/{id}/verify` | Re-verify the seal |
 | `POST` | `/v1/webhooks/signudoc` | Signed SignuDoc webhook |
 
@@ -135,8 +141,9 @@ Grant body:
 }
 ```
 
-Minor consent requires `guardian_id`, `guardian_name` and `guardian_relation`
-(`422` otherwise). Unknown `subject_type`, `lawful_basis` or `proof_method`
+Consent with `is_minor: true` or `subject_type: "child"` requires
+`guardian_id`, `guardian_name` and `guardian_relation` (`422` otherwise).
+Unknown `subject_type`, `lawful_basis` or `proof_method`
 returns a "did you mean" error. Success: `201`.
 
 ### DSAR
@@ -151,9 +158,9 @@ returns a "did you mean" error. Success: `201`.
 Submit body: `{"tenant_id":"gck","subject_id":"patient-1","right_type":"access","details":"..."}`.
 Rights: `access`, `rectification`, `erasure`, `objection`, `restriction`,
 `portability` (aliases like `delete`, `rectify` and `ACCESS` are accepted).
-Deadlines are computed automatically (7 days for access/objection, 14 for the
-rest). Success: `201`; invalid right: `422` (or `400` from the API for a bad
-value); unknown request ID: `404`.
+Fulfillment deadlines are 7 days for access, 30 days for portability,
+and 14 days for the other rights. A portability export requires a nonempty
+`subject_id` (`400` otherwise). [DSAR workflow](odpc-kenya-dpa.md#2-dsar-rights)
 
 ### Breaches
 
@@ -194,7 +201,8 @@ Body:
   "tenant_id": "gck", "source_country": "KE", "destination_country": "US",
   "recipient_name": "Cloud Vendor", "subject_id": "patient-1",
   "sensitive_data": true, "mechanism": "scc", "dpia_id": "dpia-7",
-  "consent_id": "con_1", "actor_id": "admin"
+  "consent_id": "con_1", "safeguards_reference": "confirmed-safeguards-7",
+  "actor_id": "admin"
 }
 ```
 
@@ -203,15 +211,19 @@ Mechanisms: `adequate_safeguards`, `standard_contractual_clauses` (`scc`),
 `public_interest`, `legal_claims`, `domestic`. An approved transfer returns
 `200`; a blocked one returns `422` with
 `{"error":"...","transfer":{...approved:false,rejection_reason:"..."}}`.
-Sensitive transfers without DPIA/adequacy are blocked, and so is an unknown
-mechanism (recorded for audit).
+For sensitive outbound transfers, supply a confirmed safeguards reference
+and a consent ID for the named subject. For `explicit_consent`, supply the
+subject and active consent ID for any outbound transfer. Blocked decisions are
+stored with their reason. [Transfer workflow](odpc-kenya-dpa.md#4-cross-border-transfers-dpa-4849)
 
 ### Retention and licences
 
 | Method | Path | Purpose |
 |---|---|---|
+| `GET` | `/v1/retention/policies` | List policies. Query: `tenant_id` |
 | `POST` | `/v1/retention/policies` | Register policy |
 | `GET` | `/v1/retention/due` | Query: `tenant_id` → documents past `retain_until` |
+| `GET` | `/v1/licenses` | List licences. Query: `tenant_id` |
 | `POST` | `/v1/licenses` | Register licence |
 | `GET` | `/v1/licenses/expiring` | Query: `tenant_id`, `days` (non-negative integer, default 30) |
 
@@ -231,9 +243,8 @@ invalid input: `400`. A non-numeric `days` returns `400`.
 | `POST` | `/v1/verify/run` | Body: `{"tenant_id":"..."}` → verification report |
 
 `POST /v1/redact` returns `redacted_payload` and/or `redacted_text`. `payload`
-may be an object, array or scalar. `POST /v1/verify/run` runs the same
-end-to-end suite as the CLI `verify` command. Both require `POST` (`405`
-otherwise).
+may be an object, array or scalar. `POST /v1/verify/run` runs the
+end-to-end suite with a fresh in-memory vault. Both use `POST`.
 
 ---
 
@@ -244,28 +255,45 @@ otherwise).
 | Command | Flags | Description |
 |---|---|---|
 | `routes` | `--category` | Print predefined routes as JSON |
-| `migrate` | `--db-dialect`, `--db-dsn`, `--table-prefix`, `--db-schema` | Create compliance tables |
-| `compliance-check` | `--db-dialect`, `--db-dsn`, `--table-prefix`, `--tenant` | ODPC readiness report |
-| `verify-audit` | `--db-dialect`, `--db-dsn`, `--table-prefix`, `--tenant` | Verify audit hash chain |
-| `verify-seal` | `--db-dialect`, `--db-dsn`, `--table-prefix`, `--blob-dir`, `--tenant`, `--envelope` | Verify KICA seal |
-| `verify` | `--db-dialect`, `--db-dsn`, `--table-prefix`, `--blob-dir`, `--base-url`, `--tenant`, `--json` | Run end-to-end suite |
-| `serve` | `--addr`, `--db-dialect`, `--db-dsn`, `--table-prefix`, `--db-schema`, `--blob-dir` | Serve API and UI |
+| `migrate` | SQL flags | Create and upgrade compliance tables and indexes |
+| `compliance-check` | SQL flags, `--tenant` | ODPC readiness report |
+| `verify-audit` | SQL flags, `--tenant` | Verify audit hash chain |
+| `verify-seal` | SQL flags, `--blob-dir`, `--tenant`, `--envelope` | Verify signing seal |
+| `verify` | SQL flags, `--blob-dir`, `--base-url`, `--tenant`, `--json` | Run end-to-end suite |
+| `serve` | SQL flags, `--addr`, `--allow-remote`, `--blob-dir`, `--auto-migrate` | Serve API and UI |
 
-Defaults: SQLite dialect, `kcv_` table prefix, `default` tenant, `:8090` address,
-`.vault-blobs` blob dir for `verify-seal`. `--db-dsn` empty means in-memory.
-`--base-url` empty for `verify` runs the checks in-process.
+SQL flags are `--db-dialect`, `--db-dsn`, `--table-prefix`, and `--db-schema`.
+The defaults are SQLite, `kcv_`, and the database's default schema.
+`--db-dsn` takes precedence over `KCV_DB_DSN`. PostgreSQL and MySQL require a
+DSN. With SQLite and no DSN, `serve` and `verify` use memory and `migrate`
+uses `compliance.db`. Commands that inspect persisted data require the DSN.
+The default address is `127.0.0.1:8090`. `verify-seal` uses `.vault-blobs`
+by default and needs the original encryption key and signing seed. For a
+SQLite in-memory DSN, use `serve --auto-migrate` to create the schema in the
+running process.
 
 Examples:
 
 ```bash
 ./bin/kenya-compliance-vault routes --category consent
 ./bin/kenya-compliance-vault migrate --db-dialect sqlite --db-dsn ./vault.db --table-prefix kcv_
-./bin/kenya-compliance-vault verify --db-dialect sqlite --db-dsn ./vault.db --tenant gck --json
+./bin/kenya-compliance-vault verify --db-dialect memory --json
 ./bin/kenya-compliance-vault compliance-check --db-dialect sqlite --db-dsn ./vault.db --tenant gck
 ./bin/kenya-compliance-vault verify-audit --db-dialect sqlite --db-dsn ./vault.db --tenant gck
 ./bin/kenya-compliance-vault verify-seal --db-dialect sqlite --db-dsn ./vault.db --blob-dir .vault-blobs --tenant gck --envelope env_x
-./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
+# Load KCV_ENCRYPTION_KEY_HEX and KCV_SIGNING_SEED_HEX before starting.
+./bin/kenya-compliance-vault serve --db-dialect sqlite --db-dsn ./vault.db --blob-dir .vault-blobs
 ```
+
+For persistent `serve`, load a 32-byte AES key as `KCV_ENCRYPTION_KEY_HEX`
+and a 32-byte Ed25519 seed as `KCV_SIGNING_SEED_HEX`, each as 64 hex
+characters. `KCV_SIGNING_KEY_ID` optionally labels the signing key. Run
+`migrate` before serving or set `--auto-migrate`.
+
+`verify --base-url` submits synthetic writes to the target service. Use a
+disposable service or an isolated test tenant. For authenticated targets,
+call the Go runner with `VerifyOptions.HTTPClient` configured for the host's
+authentication.
 
 ### Exit codes
 
@@ -280,9 +308,8 @@ Examples:
 - `--db-dialect` accepts canonical dialects plus aliases and common typos:
   `postgresql`/`pg`/`psql`/`postgress`/`postres`/`postgres_db`/`post_gres` →
   `postgres`; `maria`/`mariadb`/`my_sql`/`mysql_db` → `mysql`;
-  `sqlite3`/`sqllite`/`sql_lite`/`sqlite_db` → `sqlite`;
-  `mssql`/`ms_sql`/`sql_server`/`sqlserverdb` → `sqlserver`;
-  `ora`/`oracledb`/`oracle_db` → `oracle`. `memory` is a CLI-only option.
+  `sqlite3`/`sqllite`/`sql_lite`/`sqlite_db` → `sqlite`.
+  `memory` is a CLI option for ephemeral use.
   Unknown values exit `1` with a "did you mean" hint.
 - `--category` aliases are described above.
 - Stray positional arguments, blank `--tenant`, `--addr` or `--envelope` are rejected.
@@ -306,7 +333,7 @@ programmatically.
 5. A document is uploaded and encrypted.
 6. A KICA §83B excluded document type is blocked.
 7. An envelope is created, sent, signed and its Ed25519 seal verifies.
-8. A sensitive cross-border transfer without a DPIA is blocked.
+8. A sensitive cross-border transfer missing consent and safeguards evidence is blocked.
 9. The audit chain is valid.
 10. The ODPC readiness report says `compliant: true`.
 

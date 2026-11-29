@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: '1.26.x'
+          - os: ubuntu-latest
+            go: '1.27.x'
+          - os: macos-latest
+            go: '1.27.x'
+          - os: windows-latest
+            go: '1.27.x'
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: true
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - if: runner.os == 'Linux' && matrix.go == '1.27.x'
+        run: |
+          go run ./examples/go/import_package
+          go run ./examples/go/shared_db_app
+          go run ./examples/go/separate_compliance_db
+          go run ./examples/go/odpc_full_lifecycle
+          go run ./examples/go/esign_workflow
+      - if: runner.os == 'Linux' && matrix.go == '1.27.x'
+        run: go test -race -count=1 ./...
+      - if: runner.os == 'Linux' && matrix.go == '1.27.x'
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - if: runner.os == 'Linux' && matrix.go == '1.27.x'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+
+  sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: kcvtest
+          POSTGRES_PASSWORD: local-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kcvtest"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_DATABASE: kcvtest
+          MARIADB_USER: kcvtest
+          MARIADB_PASSWORD: local-test-password
+          MARIADB_RANDOM_ROOT_PASSWORD: 'yes'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          check-latest: true
+      - run: go test -count=1 -v ./store
+        env:
+          KCV_TEST_POSTGRES_DSN: postgres://postgres:local-test-password@127.0.0.1:5432/kcvtest?sslmode=disable
+          KCV_TEST_MYSQL_DSN: kcvtest:local-test-password@tcp(127.0.0.1:3306)/kcvtest
+
+  sdks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
+      - run: PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v

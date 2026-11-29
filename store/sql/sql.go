@@ -10,6 +10,7 @@ package sql
 
 import (
 	"context"
+	"crypto/sha256"
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
@@ -268,6 +269,10 @@ func (s *Store) bodyType() string {
 
 // Migrate creates all prefixed compliance vault tables if they do not exist.
 func (s *Store) Migrate(ctx context.Context) error {
+	switch s.opts.Dialect {
+	case DialectSQLServer, DialectOracle:
+		return fmt.Errorf("automatic migration is unavailable for %s", s.opts.Dialect)
+	}
 	if s.opts.SchemaName != "" && s.opts.Dialect == DialectPostgres {
 		if _, err := s.db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+s.quoteIdent(s.opts.SchemaName)); err != nil {
 			return fmt.Errorf("creating schema %q: %w", s.opts.SchemaName, err)
@@ -277,6 +282,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	idCol := s.textType(128) + " PRIMARY KEY"
 	strCol := s.textType(128)
 	bodyCol := s.bodyType()
+	auditTenantType := strCol
+	if s.opts.Dialect == DialectMySQL {
+		// Preserve exact tenant bytes in the unique audit sequence index, even
+		// when the database's default collation folds case or trailing spaces.
+		auditTenantType = "VARBINARY(512)"
+	}
 
 	ddls := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, tenant_id %s, owner_id %s, category %s, payload %s NOT NULL)`,
@@ -296,7 +307,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, tenant_id %s, entity_id %s, status %s, payload %s NOT NULL)`,
 			s.table("licenses"), idCol, strCol, strCol, strCol, bodyCol),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, seq BIGINT NOT NULL, tenant_id %s, payload %s NOT NULL)`,
-			s.table("audit_log"), idCol, strCol, bodyCol),
+			s.table("audit_log"), idCol, auditTenantType, bodyCol),
 	}
 
 	for _, ddl := range ddls {
@@ -304,36 +315,89 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrating compliance table: %w (ddl=%s)", err, ddl)
 		}
 	}
-	return s.migrateAuditIndex(ctx)
-}
-
-func (s *Store) migrateAuditIndex(ctx context.Context) error {
-	tbl := s.opts.TablePrefix + "audit_log"
-	idx := s.opts.TablePrefix + "audit_tenant_seq"
-	var query string
-	switch s.opts.Dialect {
-	case DialectPostgres, DialectSQLite:
-		query = "CREATE UNIQUE INDEX IF NOT EXISTS " + s.quoteIdent(idx) + " ON " + s.table("audit_log") + " (tenant_id, seq)"
-	case DialectMySQL:
-		// MySQL and MariaDB differ on IF NOT EXISTS for indexes.
-		const lookup = "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND index_name = ? AND non_unique = 0"
-		var found int
-		if err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); err != nil || found > 0 {
+	if err := s.migrateAuditTenant(ctx); err != nil {
+		return err
+	}
+	if err := s.createIndex(ctx, "audit_log", "audit_tenant_seq", "tenant_id, seq", true); err != nil {
+		return err
+	}
+	for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses"} {
+		if err := s.createIndex(ctx, table, table+"_tenant", "tenant_id, id", false); err != nil {
 			return err
 		}
-		query = "CREATE UNIQUE INDEX " + s.quoteIdent(idx) + " ON " + s.table("audit_log") + " (tenant_id, seq)"
-		if _, err := s.db.ExecContext(ctx, query); err != nil {
-			// Another instance may have completed the same migration.
-			if check := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); check != nil || found == 0 {
-				return fmt.Errorf("creating unique audit sequence index: %w", err)
-			}
+	}
+	for _, index := range []struct{ table, name, columns string }{
+		{"documents", "documents_owner", "tenant_id, owner_id, id"},
+		{"consents", "consent_subject_purpose", "tenant_id, subject_id, purpose, status"},
+		{"dsar_requests", "dsar_subject", "tenant_id, subject_id, id"},
+		{"envelopes", "envelopes_external", "external_id, id"},
+	} {
+		if err := s.createIndex(ctx, index.table, index.name, index.columns, false); err != nil {
+			return err
 		}
-		return nil
-	default:
+	}
+	return nil
+}
+
+func (s *Store) migrateAuditTenant(ctx context.Context) error {
+	if s.opts.Dialect != DialectMySQL {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, query); err != nil {
-		return fmt.Errorf("creating unique audit sequence index: %w", err)
+	const lookup = "SELECT data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND column_name = 'tenant_id'"
+	var kind string
+	var length int
+	err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, s.opts.TablePrefix+"audit_log").Scan(&kind, &length)
+	if err != nil {
+		return fmt.Errorf("inspecting audit tenant column: %w", err)
+	}
+	if kind == "varbinary" && length >= 512 {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table("audit_log")+" MODIFY COLUMN tenant_id VARBINARY(512)"); err != nil {
+		return fmt.Errorf("migrating audit tenant column: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) createIndex(ctx context.Context, table, name, columns string, unique bool) error {
+	tbl := s.opts.TablePrefix + table
+	idx := s.opts.TablePrefix + name
+	// PostgreSQL truncates identifiers beyond 63 bytes. Keep generated index
+	// names distinct when a shared database uses a long table prefix.
+	if len(idx) > 63 {
+		sum := sha256.Sum256([]byte(idx))
+		idx = fmt.Sprintf("%s_%x", idx[:46], sum[:8])
+	}
+	ddl := "CREATE "
+	if unique {
+		ddl += "UNIQUE "
+	}
+	ddl += "INDEX "
+	target := s.quoteIdent(idx) + " ON " + s.table(table) + " (" + columns + ")"
+	switch s.opts.Dialect {
+	case DialectPostgres, DialectSQLite:
+		if _, err := s.db.ExecContext(ctx, ddl+"IF NOT EXISTS "+target); err != nil {
+			return fmt.Errorf("creating index %q: %w", idx, err)
+		}
+	case DialectMySQL:
+		// MySQL and MariaDB differ on IF NOT EXISTS for indexes.
+		lookup := "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND index_name = ?"
+		if unique {
+			lookup += " AND non_unique = 0"
+		}
+		var found int
+		if err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); err != nil {
+			return fmt.Errorf("inspecting index %q: %w", idx, err)
+		}
+		if found > 0 {
+			return nil
+		}
+		if _, err := s.db.ExecContext(ctx, ddl+target); err != nil {
+			// Another instance may have completed the same migration.
+			if check := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, tbl, idx).Scan(&found); check != nil || found == 0 {
+				return fmt.Errorf("creating index %q: %w", idx, err)
+			}
+		}
 	}
 	return nil
 }
@@ -427,14 +491,9 @@ func (s *Store) upsert(ctx context.Context, tableName string, cols []string, val
 }
 
 func getByID[T any](ctx context.Context, s *Store, tableName, tenantID, id string) (*T, error) {
-	q := "SELECT payload FROM " + s.table(tableName) + " WHERE " + s.eq("id", 1)
-	args := []any{id}
-	if tenantID != "" {
-		q += " AND " + s.eq("tenant_id", 2)
-		args = append(args, tenantID)
-	}
+	q := "SELECT payload FROM " + s.table(tableName) + " WHERE " + s.eq("id", 1) + " AND " + s.eq("tenant_id", 2)
 	var raw string
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, q, id, tenantID).Scan(&raw)
 	if errors.Is(err, stdsql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -446,6 +505,13 @@ func getByID[T any](ctx context.Context, s *Store, tableName, tenantID, id strin
 		return nil, err
 	}
 	return &out, nil
+}
+
+func (s *Store) tenantFilter(f store.Filter) ([]string, []any) {
+	if f.ExactTenant || f.TenantID != "" {
+		return []string{s.eq("tenant_id", 1)}, []any{f.TenantID}
+	}
+	return nil, nil
 }
 
 func listByWhere[T any](ctx context.Context, s *Store, tableName string, conds []string, args []any, orderBy string, f store.Filter) ([]*T, error) {
@@ -528,15 +594,13 @@ func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
 }
 
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Document, error) {
-	var conds []string
-	var args []any
+	conds, args := s.tenantFilter(f)
 	addCond := func(col, val string) {
 		if val != "" {
 			args = append(args, val)
 			conds = append(conds, s.eq(col, len(args)))
 		}
 	}
-	addCond("tenant_id", f.TenantID)
 	addCond("category", f.Category)
 	addCond("owner_id", f.SubjectID)
 	return listByWhere[store.Document](ctx, s, "documents", conds, args, "id ASC", f)
@@ -601,28 +665,24 @@ func (s *Store) replaceVersioned(ctx context.Context, table, id, tenantID string
 	return err
 }
 func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*store.Envelope, error) {
-	q := "SELECT payload FROM " + s.table("envelopes") + " WHERE " + s.eq("external_id", 1)
-	var raw string
-	err := s.db.QueryRowContext(ctx, q, externalID).Scan(&raw)
-	if errors.Is(err, stdsql.ErrNoRows) {
+	if externalID == "" {
 		return nil, store.ErrNotFound
 	}
+	matches, err := listByWhere[store.Envelope](ctx, s, "envelopes", []string{s.eq("external_id", 1)}, []any{externalID}, "id ASC", store.Filter{Limit: 2})
 	if err != nil {
 		return nil, err
 	}
-	var out store.Envelope
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return nil, err
+	switch len(matches) {
+	case 0:
+		return nil, store.ErrNotFound
+	case 1:
+		return matches[0], nil
+	default:
+		return nil, store.ErrConflict
 	}
-	return &out, nil
 }
 func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
-	var conds []string
-	var args []any
-	if f.TenantID != "" {
-		args = append(args, f.TenantID)
-		conds = append(conds, s.eq("tenant_id", len(args)))
-	}
+	conds, args := s.tenantFilter(f)
 	if f.Status != "" {
 		args = append(args, f.Status)
 		conds = append(conds, s.eq("status", len(args)))
@@ -642,9 +702,8 @@ func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.Con
 	return getByID[store.ConsentRecord](ctx, s, "consents", tenantID, id)
 }
 func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.ConsentRecord, error) {
-	var conds []string
-	var args []any
-	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"subject_id", f.SubjectID}, {"purpose", f.Purpose}, {"status", f.Status}} {
+	conds, args := s.tenantFilter(f)
+	for _, pair := range [][2]string{{"subject_id", f.SubjectID}, {"purpose", f.Purpose}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
 			conds = append(conds, s.eq(pair[0], len(args)))
@@ -665,9 +724,8 @@ func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRe
 	return getByID[store.DSARRequest](ctx, s, "dsar_requests", tenantID, id)
 }
 func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
-	var conds []string
-	var args []any
-	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"subject_id", f.SubjectID}, {"status", f.Status}} {
+	conds, args := s.tenantFilter(f)
+	for _, pair := range [][2]string{{"subject_id", f.SubjectID}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
 			conds = append(conds, s.eq(pair[0], len(args)))
@@ -688,12 +746,7 @@ func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.Brea
 	return getByID[store.BreachIncident](ctx, s, "breaches", tenantID, id)
 }
 func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
-	var conds []string
-	var args []any
-	if f.TenantID != "" {
-		args = append(args, f.TenantID)
-		conds = append(conds, s.eq("tenant_id", len(args)))
-	}
+	conds, args := s.tenantFilter(f)
 	if f.Status != "" {
 		args = append(args, f.Status)
 		conds = append(conds, s.eq("status", len(args)))
@@ -710,12 +763,7 @@ func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer)
 		[]any{tr.ID, tr.TenantID, string(b)})
 }
 func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
-	var conds []string
-	var args []any
-	if f.TenantID != "" {
-		args = append(args, f.TenantID)
-		conds = append(conds, s.eq("tenant_id", len(args)))
-	}
+	conds, args := s.tenantFilter(f)
 	return listByWhere[store.CrossBorderTransfer](ctx, s, "transfers", conds, args, "id ASC", f)
 }
 
@@ -731,12 +779,7 @@ func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*s
 	return getByID[store.RetentionPolicy](ctx, s, "retention_policies", tenantID, id)
 }
 func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*store.RetentionPolicy, error) {
-	var conds []string
-	var args []any
-	if f.TenantID != "" {
-		args = append(args, f.TenantID)
-		conds = append(conds, s.eq("tenant_id", len(args)))
-	}
+	conds, args := s.tenantFilter(f)
 	if f.Category != "" {
 		args = append(args, f.Category)
 		conds = append(conds, s.eq("category", len(args)))
@@ -753,9 +796,8 @@ func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) e
 		[]any{lic.ID, lic.TenantID, lic.EntityID, lic.Status, string(b)})
 }
 func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.ComplianceLicense, error) {
-	var conds []string
-	var args []any
-	for _, pair := range [][2]string{{"tenant_id", f.TenantID}, {"entity_id", f.EntityID}, {"status", f.Status}} {
+	conds, args := s.tenantFilter(f)
+	for _, pair := range [][2]string{{"entity_id", f.EntityID}, {"status", f.Status}} {
 		if pair[1] != "" {
 			args = append(args, pair[1])
 			conds = append(conds, s.eq(pair[0], len(args)))
@@ -814,11 +856,6 @@ func (s *Store) WalkAudit(ctx context.Context, tenantID string, visit func(*stor
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
-	var conds []string
-	var args []any
-	if f.TenantID != "" {
-		args = append(args, f.TenantID)
-		conds = append(conds, s.eq("tenant_id", len(args)))
-	}
+	conds, args := s.tenantFilter(f)
 	return listByWhere[store.AuditEntry](ctx, s, "audit_log", conds, args, "seq ASC", f)
 }

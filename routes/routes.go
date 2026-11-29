@@ -5,6 +5,7 @@ package routes
 import (
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/mwangigitau/kenya-compliance-vault/values"
@@ -72,7 +73,7 @@ func ValidatePrefix(prefix string) error {
 	if p == "" {
 		return nil
 	}
-	if strings.ContainsAny(p, "{}?*") || strings.ContainsAny(p, " \t\n\r") {
+	if path.Clean(p) != p || strings.ContainsAny(p, "{}?*%#\\ \t\n\r") {
 		return fmt.Errorf("invalid mount prefix %q: use a literal path such as /api/compliance", prefix)
 	}
 	return nil

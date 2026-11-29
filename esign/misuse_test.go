@@ -120,7 +120,7 @@ func TestSendEnvelopeWithNoSignersDoesNotPanic(t *testing.T) {
 func TestWebhookRejectsUnknownEventsAndSigners(t *testing.T) {
 	eng, st := newMisuseEngine(t)
 	ctx := context.Background()
-	secret := "whsec_misuse_test"
+	secret := "legacy_misuse_secret"
 	client := NewSignuDocClient(SignuDocConfig{WebhookSecret: secret}, st, audit.NewLogger(st))
 	if err := st.SaveEnvelope(ctx, &store.Envelope{
 		ID: "env1", TenantID: "gck", ExternalID: "sd1", Status: store.EnvelopeSent,

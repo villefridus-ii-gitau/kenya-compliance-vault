@@ -1,7 +1,7 @@
 // Package vault provides the unified ComplianceVault orchestrator tying together
 // encrypted document storage, KICA §83P/§83B e-signatures (native SignuDoc-style
 // + external SignuDoc adapter), Kenya DPA 2019 / ODPC workflows, PII/PHI redaction,
-// and hash-chained immutable audit logging.
+// and tamper-evident audit logging.
 package vault
 
 import (
@@ -403,6 +403,9 @@ func (v *ComplianceVault) DownloadDocument(ctx context.Context, tenantID, docID,
 	doc, err := v.Store.GetDocument(ctx, tenantID, docID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if doc.TenantID != tenantID {
+		return nil, nil, store.ErrNotFound
 	}
 	if doc.DisposedAt != nil || doc.DisposalPending {
 		return nil, nil, fmt.Errorf("document %q has been disposed", docID)

@@ -30,34 +30,37 @@ var ErrCrossBorderTransferBlocked = errors.New("cross-border transfer blocked un
 
 // EvaluateTransferRequest describes a proposed outbound personal data transfer.
 type EvaluateTransferRequest struct {
-	TenantID           string                  `json:"tenant_id"`
-	SourceCountry      string                  `json:"source_country,omitempty"`
-	DestinationCountry string                  `json:"destination_country"`
-	RecipientName      string                  `json:"recipient_name"`
-	SubjectID          string                  `json:"subject_id,omitempty"`
-	DataCategories     []string                `json:"data_categories,omitempty"`
-	SensitiveData      bool                    `json:"sensitive_data"`
-	Mechanism          store.TransferMechanism `json:"mechanism"`
-	ConsentID          string                  `json:"consent_id,omitempty"`
-	DPIAID             string                  `json:"dpia_id,omitempty"`
-	ActorID            string                  `json:"actor_id,omitempty"`
+	TenantID            string                  `json:"tenant_id"`
+	SourceCountry       string                  `json:"source_country,omitempty"`
+	DestinationCountry  string                  `json:"destination_country"`
+	RecipientName       string                  `json:"recipient_name"`
+	SubjectID           string                  `json:"subject_id,omitempty"`
+	DataCategories      []string                `json:"data_categories,omitempty"`
+	SensitiveData       bool                    `json:"sensitive_data"`
+	Mechanism           store.TransferMechanism `json:"mechanism"`
+	ConsentID           string                  `json:"consent_id,omitempty"`
+	DPIAID              string                  `json:"dpia_id,omitempty"`
+	SafeguardsReference string                  `json:"safeguards_reference,omitempty"` // Reference to confirmed safeguards for sensitive transfers.
+	ActorID             string                  `json:"actor_id,omitempty"`
 }
 
 // TransferService enforces Kenya DPA §§48–49 cross-border transfer rules.
 type TransferService struct {
-	store   store.Store
-	consent *ConsentService
-	audit   *audit.Logger
+	store store.Store
+	audit *audit.Logger
 }
 
-// NewTransferService creates a TransferService backed by st, cs, and aud.
-func NewTransferService(st store.Store, cs *ConsentService, aud *audit.Logger) *TransferService {
-	return &TransferService{store: st, consent: cs, audit: aud}
+// NewTransferService creates a TransferService backed by st and aud.
+// The consent service argument is retained for source compatibility.
+func NewTransferService(st store.Store, _ *ConsentService, aud *audit.Logger) *TransferService {
+	return &TransferService{store: st, audit: aud}
 }
 
-// EvaluateAndRecord assesses whether a cross-border transfer satisfies Kenya DPA §§48–49,
-// persists the decision, and returns ErrCrossBorderTransferBlocked when disallowed.
+// EvaluateAndRecord checks the supplied transfer evidence and persists the decision.
+// The caller verifies that the consent covers the proposed transfer and the
+// safeguards reference corresponds to actual confirmation.
 func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTransferRequest) (*store.CrossBorderTransfer, error) {
+	req.SourceCountry = strings.ToUpper(strings.TrimSpace(req.SourceCountry))
 	if req.SourceCountry == "" {
 		req.SourceCountry = "KE"
 	}
@@ -75,43 +78,42 @@ func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTra
 	}
 
 	tr := &store.CrossBorderTransfer{
-		ID:                 crypto.RandomID("xfr"),
-		TenantID:           req.TenantID,
-		SourceCountry:      strings.ToUpper(req.SourceCountry),
-		DestinationCountry: dest,
-		RecipientName:      req.RecipientName,
-		DataCategories:     req.DataCategories,
-		SensitiveData:      req.SensitiveData,
-		Mechanism:          req.Mechanism,
-		ConsentID:          req.ConsentID,
-		DPIAID:             req.DPIAID,
-		Approved:           true,
-		CreatedAt:          time.Now().UTC(),
+		ID:                  crypto.RandomID("xfr"),
+		TenantID:            req.TenantID,
+		SourceCountry:       req.SourceCountry,
+		DestinationCountry:  dest,
+		RecipientName:       req.RecipientName,
+		SubjectID:           req.SubjectID,
+		DataCategories:      req.DataCategories,
+		SensitiveData:       req.SensitiveData,
+		Mechanism:           req.Mechanism,
+		ConsentID:           req.ConsentID,
+		DPIAID:              req.DPIAID,
+		SafeguardsReference: strings.TrimSpace(req.SafeguardsReference),
+		CreatedAt:           time.Now().UTC(),
 	}
 
 	if dest == "KE" {
 		tr.Mechanism = store.MechanismDomestic
 	} else {
-		switch req.Mechanism {
-		case store.MechanismAdequateSafeguards, store.MechanismSCC, store.MechanismBCR,
-			store.MechanismContractNecessity, store.MechanismPublicInterest, store.MechanismLegalClaims:
-			if req.SensitiveData && strings.TrimSpace(req.DPIAID) == "" && req.Mechanism != store.MechanismAdequateSafeguards {
-				tr.Approved = false
-				tr.RejectionReason = "DPA §49: transferring sensitive personal data outside Kenya requires a DPIA (dpia_id) or ODPC adequacy decision"
-			}
-		case store.MechanismExplicitConsent:
-			if strings.TrimSpace(req.ConsentID) == "" {
-				tr.Approved = false
-				tr.RejectionReason = "DPA §49: explicit_consent mechanism requires a valid consent_id"
-			} else if c, err := s.store.GetConsent(ctx, req.TenantID, req.ConsentID); err != nil || c.Status != store.ConsentGranted {
-				tr.Approved = false
-				tr.RejectionReason = "DPA §49: referenced consent_id is not active/granted"
-			}
+		switch tr.Mechanism {
+		case store.MechanismAdequateSafeguards, store.MechanismSCC, store.MechanismBCR, store.MechanismContractNecessity,
+			store.MechanismPublicInterest, store.MechanismLegalClaims, store.MechanismExplicitConsent:
 		default:
-			tr.Approved = false
 			tr.RejectionReason = fmt.Sprintf("DPA §48: unsupported or missing cross-border transfer mechanism %q", req.Mechanism)
 		}
+		if tr.RejectionReason == "" && req.SensitiveData && tr.SafeguardsReference == "" {
+			tr.RejectionReason = "DPA §49: sensitive transfers require a safeguards_reference confirming appropriate safeguards"
+		}
+		if tr.RejectionReason == "" && (req.SensitiveData || req.Mechanism == store.MechanismExplicitConsent) {
+			reason, err := s.checkTransferConsent(ctx, req, tr.CreatedAt)
+			if err != nil {
+				return nil, err
+			}
+			tr.RejectionReason = reason
+		}
 	}
+	tr.Approved = tr.RejectionReason == ""
 
 	if err := s.store.SaveTransfer(ctx, tr); err != nil {
 		return nil, err
@@ -131,6 +133,20 @@ func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTra
 		return tr, fmt.Errorf("%w: %s", ErrCrossBorderTransferBlocked, tr.RejectionReason)
 	}
 	return tr, nil
+}
+
+func (s *TransferService) checkTransferConsent(ctx context.Context, req EvaluateTransferRequest, at time.Time) (string, error) {
+	if strings.TrimSpace(req.SubjectID) == "" || strings.TrimSpace(req.ConsentID) == "" {
+		return "transfer requires subject_id and consent_id", nil
+	}
+	c, err := s.store.GetConsent(ctx, req.TenantID, req.ConsentID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "", fmt.Errorf("checking transfer consent: %w", err)
+	}
+	if c == nil || c.TenantID != req.TenantID || c.SubjectID != req.SubjectID || c.LawfulBasis != "consent" || !consentActiveAt(c, at) {
+		return "consent_id must refer to active consent for the transfer subject", nil
+	}
+	return "", nil
 }
 
 // List returns transfer evaluation records matching f.

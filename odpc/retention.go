@@ -126,7 +126,7 @@ func (s *RetentionService) ReleaseLegalHold(ctx context.Context, tenantID, docID
 
 // ListDueForDisposal returns active, non-held documents whose RetainUntil has passed as of now.
 func (s *RetentionService) ListDueForDisposal(ctx context.Context, tenantID string, now time.Time) ([]*store.Document, error) {
-	docs, err := s.store.ListDocuments(ctx, store.Filter{TenantID: tenantID})
+	docs, err := s.store.ListDocuments(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +215,7 @@ func (s *RetentionService) RegisterLicense(ctx context.Context, lic *store.Compl
 
 // ListExpiringLicenses returns licences that are expired or expiring within withinDays.
 func (s *RetentionService) ListExpiringLicenses(ctx context.Context, tenantID string, withinDays int, now time.Time) ([]*store.ComplianceLicense, error) {
-	all, err := s.store.ListLicenses(ctx, store.Filter{TenantID: tenantID})
+	all, err := s.store.ListLicenses(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return nil, err
 	}

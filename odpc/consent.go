@@ -35,7 +35,7 @@ var (
 
 // ErrGuardianConsentRequired enforces DPA 2019 Section 33: processing personal
 // data of a child requires verifiable consent from a parent or legal guardian.
-var ErrGuardianConsentRequired = errors.New("Kenya DPA Section 33: minor consent requires guardian_id, guardian_name, and guardian_relation")
+var ErrGuardianConsentRequired = errors.New("minor consent requires guardian_id, guardian_name, and guardian_relation (Kenya DPA §33)")
 
 // GrantConsentRequest describes a free, specific, informed consent capture event.
 type GrantConsentRequest struct {
@@ -81,11 +81,6 @@ func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*s
 	if strings.TrimSpace(req.PolicyVersion) == "" {
 		return nil, fmt.Errorf("policy_version is required (DPA §32 informed consent)")
 	}
-	if req.IsMinor {
-		if strings.TrimSpace(req.GuardianID) == "" || strings.TrimSpace(req.GuardianName) == "" || strings.TrimSpace(req.GuardianRelation) == "" {
-			return nil, ErrGuardianConsentRequired
-		}
-	}
 	if req.SubjectType == "" {
 		req.SubjectType = "patient"
 	} else {
@@ -95,6 +90,10 @@ func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*s
 			return nil, err
 		}
 		req.SubjectType = resolved
+	}
+	req.IsMinor = req.IsMinor || req.SubjectType == "child"
+	if req.IsMinor && (strings.TrimSpace(req.GuardianID) == "" || strings.TrimSpace(req.GuardianName) == "" || strings.TrimSpace(req.GuardianRelation) == "") {
+		return nil, ErrGuardianConsentRequired
 	}
 	if req.LawfulBasis == "" {
 		req.LawfulBasis = "consent"
@@ -116,14 +115,14 @@ func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*s
 		}
 		req.ProofMethod = resolved
 	}
-	if req.ExpiresInDays < 0 {
-		return nil, fmt.Errorf("expires_in_days must not be negative (got %d)", req.ExpiresInDays)
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > MaxRetentionDays {
+		return nil, fmt.Errorf("expires_in_days must be between 0 and %d", MaxRetentionDays)
 	}
 
 	now := time.Now().UTC()
 	var exp *time.Time
 	if req.ExpiresInDays > 0 {
-		t := now.Add(time.Duration(req.ExpiresInDays) * 24 * time.Hour)
+		t := now.AddDate(0, 0, req.ExpiresInDays)
 		exp = &t
 	}
 
@@ -172,6 +171,9 @@ func (s *ConsentService) Withdraw(ctx context.Context, tenantID, consentID, acto
 	if err != nil {
 		return nil, err
 	}
+	if rec.Status == store.ConsentWithdrawn {
+		return rec, nil
+	}
 	now := time.Now().UTC()
 	rec.Status = store.ConsentWithdrawn
 	rec.WithdrawnAt = &now
@@ -190,25 +192,31 @@ func (s *ConsentService) Withdraw(ctx context.Context, tenantID, consentID, acto
 
 // HasValidConsent reports whether subjectID currently has active, unexpired consent for purpose.
 func (s *ConsentService) HasValidConsent(ctx context.Context, tenantID, subjectID, purpose string) (bool, *store.ConsentRecord, error) {
+	if strings.TrimSpace(subjectID) == "" || strings.TrimSpace(purpose) == "" {
+		return false, nil, fmt.Errorf("subject_id and purpose are required")
+	}
 	list, err := s.store.ListConsents(ctx, store.Filter{
-		TenantID:  tenantID,
-		SubjectID: subjectID,
-		Purpose:   purpose,
-		Status:    string(store.ConsentGranted),
+		TenantID:    tenantID,
+		ExactTenant: true,
+		SubjectID:   subjectID,
+		Purpose:     purpose,
+		Status:      string(store.ConsentGranted),
 	})
 	if err != nil {
 		return false, nil, err
 	}
 	now := time.Now().UTC()
 	for _, rec := range list {
-		if rec.ExpiresAt != nil && now.After(*rec.ExpiresAt) {
-			rec.Status = store.ConsentExpired
-			_ = s.store.SaveConsent(ctx, rec)
-			continue
+		if rec.TenantID == tenantID && rec.SubjectID == subjectID && rec.Purpose == purpose && consentActiveAt(rec, now) {
+			return true, rec, nil
 		}
-		return true, rec, nil
 	}
 	return false, nil, nil
+}
+
+func consentActiveAt(rec *store.ConsentRecord, now time.Time) bool {
+	return rec.Status == store.ConsentGranted && rec.WithdrawnAt == nil && !now.Before(rec.GrantedAt) &&
+		(rec.ExpiresAt == nil || now.Before(*rec.ExpiresAt))
 }
 
 // List returns consent records matching f.

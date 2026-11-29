@@ -1,10 +1,8 @@
 # SDKs: Go, TypeScript and Python
 
-All three clients talk to the same HTTP API and apply the same defensive rules
-locally: absolute `http(s)` base URLs, non-empty identifiers, escaped URL path
-segments, 32 MiB document limit, normalized enums with "did you mean" errors,
-local KICA §83B blocking, and DPA §33 guardian checks. Nothing is sent to the
-server when local validation fails.
+Integrate the Go package directly into a service. The TypeScript and Python
+clients use HTTP and support a mounted URL prefix and application authentication
+headers. Use HTTPS for deployed clients and pass the final endpoint URL.
 
 ## Go
 
@@ -13,8 +11,7 @@ You have two Go entry points:
 1. **Module root** (`cv "github.com/mwangigitau/kenya-compliance-vault"`) —
    the recommended, highest-level facade. It registers SQL drivers and re-exports
    types/errors.
-2. **`sdk/go`** — a thin lower-level facade with the same ideas, convenient when
-   you only need the HTTP client pieces.
+2. **`sdk/go`** — a second facade for vault construction and HTTP mounting.
 
 ### Module root quick reference
 
@@ -25,10 +22,12 @@ import cv "github.com/mwangigitau/kenya-compliance-vault"
 | Function | Purpose |
 |---|---|
 | `cv.New(cfg)` / `cv.NewVault(cfg)` | Build a vault from `cv.Config` (dialect, DSN, shared DB, keys, blob dir, services) |
+| `cv.NewContext(ctx, cfg)` | Construct the vault with caller-controlled startup and migration deadlines |
 | `cv.NewMemoryVault()` | Zero-config in-memory vault |
-| `cv.OpenVault(dialect, dsn)` | Dedicated SQL database with `kcv_` prefix and auto-migration |
-| `cv.OpenSharedVault(db, dialect, prefix)` | Reuse your `*sql.DB` without closing it |
-| `cv.Mount(mux, v, opts)` | Mount the HTTP API under a prefix |
+| `cv.OpenVault(dialect, dsn)` | Dedicated SQL metadata, auto-migration and in-memory blobs |
+| `cv.OpenSharedVault(db, dialect, prefix)` | Reuse your `*sql.DB` with in-memory blobs |
+| `cv.Mount(mux, v, opts)` | Mount the HTTP API and optionally require an authenticated identity |
+| `cv.WithIdentity(ctx, tenantID, actorID)` | Bind the authenticated tenant and actor to a request |
 | `cv.NewServer(v)` | Standalone `http.Handler` |
 | `cv.NewVerifier(opts)` | End-to-end verification runner |
 | `cv.VerifyAuditChain(ctx, v, tenantID)` | Verify the hash chain |
@@ -49,11 +48,12 @@ Common aliases: `cv.Vault`, `cv.Config`, `cv.UploadDocumentRequest`,
 `cv.ClassPublic/Internal/Personal/SensitiveHealth`,
 `cv.MaxRequestBodyBytes`, `cv.MaxDocumentBytes`.
 
-Error sentinels for `errors.Is`: `cv.ErrNotFound`, `cv.ErrBlobNotFound`,
+Error sentinels for `errors.Is`: `cv.ErrNotFound`, `cv.ErrConflict`, `cv.ErrBlobNotFound`,
 `cv.ErrBlobTampered`, `cv.ErrBlobTooLarge`, `cv.ErrDocumentTooLarge`,
-`cv.ErrInvalidKeySize`, `cv.ErrInvalidSigningKey`, `cv.ErrTokenTooLarge`,
+`cv.ErrInvalidKeySize`, `cv.ErrEncryptionKeyRequired`, `cv.ErrInvalidSigningKey`, `cv.ErrTokenTooLarge`,
 `cv.ErrInvalidClassification`, `cv.ErrNotConfigured`,
 `cv.ErrInvalidSigningToken`, `cv.ErrOutOfOrderSigner`,
+`cv.ErrSignerVerificationFailed`, `cv.ErrSignerVerificationUnavailable`,
 `cv.ErrKICAExcludedDocument`, `cv.ErrInvalidWebhookSignature`,
 `cv.ErrWebhookNotConfigured`, `cv.ErrGuardianConsentRequired`,
 `cv.ErrCrossBorderTransferBlocked`, `cv.ErrLegalHoldActive`.
@@ -85,8 +85,8 @@ It exports `sdk.NormalizeDialect`, `sdk.Vault`, `sdk.Config`,
 
 ## TypeScript
 
-Source: `sdk/typescript/index.ts`. Compatible with Node.js 22+/25+ native
-TypeScript execution and browsers using `fetch`.
+Use `sdk/typescript/index.ts` in your application build. The examples also
+run directly with maintained Node.js versions that support native TypeScript.
 
 ```ts
 import {
@@ -98,7 +98,10 @@ import {
   PREDEFINED_ROUTES,
 } from './sdk/typescript/index.ts';
 
-const api = new KenyaComplianceVaultClient('http://localhost:8090');
+const api = new KenyaComplianceVaultClient('https://app.example/api/compliance', {
+  headers: { Authorization: `Bearer ${accessToken}` },
+  timeoutMs: 15_000,
+});
 ```
 
 ### Client methods
@@ -124,10 +127,10 @@ Helper functions:
   option or throws `SDKValidationError` with a suggestion.
 - `KICA_EXCLUDED_DOCUMENT_TYPES` is a read-only set of blocked document types.
 
-Local validation includes base URL scheme/host, base64 syntax and non-empty
-decoded data, 32 MiB limit, classification/routing/verification/field-type
-aliases, signer count and email syntax, and KICA exclusions. URL path segments
-are `encodeURIComponent`-escaped. Requests time out after 15 seconds.
+The client checks the HTTP URL, base64 syntax, JSON request size, enum values,
+signer count, email syntax and built-in exclusions. It escapes path segments
+and rejects dot-segment identifiers. Redirects return an error and the
+default timeout is 15 seconds.
 
 Examples: `examples/typescript/quickstart.ts`,
 `examples/typescript/input_validation.ts`. Tests:
@@ -153,7 +156,11 @@ from kenya_compliance_vault import (
     PREDEFINED_ROUTES,
     MAX_DOCUMENT_BYTES,
 )
-api = ComplianceVaultClient('http://localhost:8090')
+api = ComplianceVaultClient(
+    "https://app.example/api/compliance",
+    headers={"Authorization": f"Bearer {access_token}"},
+    timeout=15,
+)
 ```
 
 ### Client methods
@@ -161,7 +168,7 @@ api = ComplianceVaultClient('http://localhost:8090')
 | Method | Purpose |
 |---|---|
 | `health()` / `list_routes()` | Discovery |
-| `upload_document(tenant_id, owner_id, file_name, content: bytes, category='general', classification='personal')` | Upload; validates non-empty bytes and ≤32 MiB |
+| `upload_document(tenant_id, owner_id, file_name, content: bytes, category='general', classification='personal')` | Upload nonempty bytes within the JSON request limit |
 | `grant_consent(payload)` | Requires `subject_id`, `purpose`, `policy_version`; minor guardian fields enforced |
 | `check_consent(tenant_id, subject_id, purpose)` | Consent check |
 | `create_envelope(payload)` | Requires `document_id`, `title`, 1–10 signers; KICA exclusions blocked locally |
@@ -178,10 +185,12 @@ Helpers:
 - `redact_kenya_pii(payload)` recursively masks PII in dicts (including
   differently spelled keys), lists/tuples/sets and strings; cyclic structures
   are handled safely.
-- `MAX_DOCUMENT_BYTES` is 32 MiB.
+- `MAX_DOCUMENT_BYTES` is the vault's direct document limit. SDK JSON uploads
+  fit slightly less than 24 MiB of binary data because of base64 and metadata.
 
-Errors from the server are raised as `RuntimeError` with the HTTP method, path,
-status code and body. Network failures are reported with the underlying reason.
+Requests default to a 15-second socket timeout and reject redirects. Server
+errors raise `RuntimeError` with the HTTP method, endpoint, status and a
+bounded portion of the response.
 
 Examples: `examples/python/quickstart.py`,
 `examples/python/input_validation.py`. Tests: `sdk/python/tests/test_client.py`,

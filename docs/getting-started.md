@@ -5,7 +5,8 @@ a running HTTP server, and a first signed contract link.
 
 ## 1. Requirements
 
-- Go 1.26 or newer (the module declares `go 1.26.0`).
+- Go 1.26 or newer. Use the latest patch release for your Go series.
+  [Go release history](https://go.dev/doc/devel/release)
 - Optional: Node.js 22+ for the TypeScript SDK, Python 3.9+ for the Python SDK.
 - Optional: PostgreSQL, MySQL or SQLite for persistent storage. SQLite needs no
   server; its driver is registered for you when you import the module root.
@@ -15,6 +16,8 @@ a running HTTP server, and a first signed contract link.
 ```bash
 go get github.com/mwangigitau/kenya-compliance-vault
 ```
+
+For a deployed consumer, pin the module to the tag or commit you tested.
 
 Import the module root. It registers the Postgres, MySQL and SQLite drivers, so
 you do not need to import sub-packages just to connect:
@@ -61,8 +64,8 @@ func main() {
 
 What happened behind the scenes:
 1. A random 32-byte AES key was generated (in-memory only).
-2. The bytes were encrypted with AES-256-GCM, hashed with SHA-256 and written to
-   an in-memory blob store with a `.sha256` sidecar.
+2. The bytes were encrypted with AES-256-GCM and stored in memory alongside
+   their SHA-256 digest.
 3. Metadata was saved in an in-memory store.
 4. Two audit entries (upload, download) were appended to a hash chain.
 
@@ -71,36 +74,38 @@ key (next section) if you need the documents later.
 
 ## 4. Persist data
 
-### SQLite file (simplest production setup)
+### SQLite file and durable blobs
+
+Load a stable 32-byte encryption key and Ed25519 private key from your
+application's secret store. In this example `encryptionKey` and `signingKey`
+are the loaded values.
 
 ```go
-v, err := cv.OpenVault(cv.DialectSQLite, "./vault.db")
-if err != nil { panic(err) }
-defer v.Close()
-```
-
-Set a stable encryption key so restarts can decrypt existing blobs:
-
-```go
-key, _ := hex.DecodeString("...64 hex characters = 32 bytes...")
-v, err := cv.New(cv.Config{
+v, err := cv.NewContext(ctx, cv.Config{
     Dialect:       cv.DialectSQLite,
     DSN:           "./vault.db",
     AutoMigrate:   true,
     TablePrefix:   "kcv_",
-    EncryptionKey: key,
+    EncryptionKey: encryptionKey,
+    SigningPrivKey: signingKey,
     BlobDir:       "./vault-blobs",
 })
+if err != nil { panic(err) }
+defer v.Close()
 ```
 
-`AutoMigrate: true` creates the compliance tables if they do not exist. In
-production you may prefer to run the CLI `migrate` command once and then set
-`AutoMigrate: false`.
+`AutoMigrate: true` creates or upgrades the compliance schema. To use a
+separate schema owner, run `migrate` with that role before starting the
+application with `AutoMigrate: false`.
 
 ### Share your application's database
 
 ```go
-v, err := cv.OpenSharedVault(hostDB, cv.DialectPostgres, "kcv_")
+v, err := cv.New(cv.Config{
+    SharedSQLDB: hostDB, Dialect: cv.DialectPostgres, TablePrefix: "kcv_",
+    BlobDir: "./vault-blobs", EncryptionKey: encryptionKey, SigningPrivKey: signingKey,
+    AutoMigrate: true,
+})
 ```
 
 Compliance tables use the `kcv_` prefix so they coexist with your own tables.
@@ -115,6 +120,9 @@ v, err := cv.New(cv.Config{
     DSN:            appDSN,
     AuditDBDialect: cv.DialectPostgres,
     AuditDBDSN:     wormDSN,
+    BlobDir:        "./vault-blobs",
+    EncryptionKey: encryptionKey,
+    SigningPrivKey: signingKey,
     AutoMigrate:    true,
 })
 ```
@@ -139,25 +147,25 @@ interface.
 
 ```bash
 go build -o bin/kenya-compliance-vault ./cli
-./bin/kenya-compliance-vault migrate --db-dialect sqlite --db-dsn ./vault.db
-./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
+./bin/kenya-compliance-vault serve --db-dialect memory
 ```
 
-- Health: `http://localhost:8090/health`
-- Route catalogue: `http://localhost:8090/v1/routes`
-- UI: `http://localhost:8090/ui/`
+- Health at `http://127.0.0.1:8090/health`
+- Route catalogue at `http://127.0.0.1:8090/v1/routes`
+- UI at `http://127.0.0.1:8090/ui/`
 
-Mount into an existing HTTP service instead:
+Mount into an existing HTTP service.
 
 ```go
 mux := http.NewServeMux()
-_, err := cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
-http.ListenAndServe(":8090", mux)
-// health is now /api/compliance/health
+_, err := cv.Mount(mux, v, cv.MountOptions{
+    Prefix: "/api/compliance", RequireIdentity: true,
+})
 ```
 
-There is no authentication built in. Add your own auth middleware or reverse
-proxy before exposing the service.
+Bind the authenticated caller with `cv.WithIdentity` in your host middleware
+before serving the mux. Use the production guide to configure operation access
+and persistent storage. [Production deployment](security.md)
 
 ## 6. Sign your first contract using a link
 
@@ -250,10 +258,10 @@ node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
 | No persistent `EncryptionKey` | Data cannot be decrypted after restart | Supply a 32-byte key from a secret store |
 | `Dialect: "postgress"` | Alias resolves to Postgres; if no server, connection fails clearly | Use a real DSN or `sqlite` |
 | Unknown dialect like `mongo_db` | Error listing supported dialects | Use `cv.NormalizeDialect` to check config |
-| Empty `tenant_id` | All records share one namespace | Choose a tenant ID per client |
+| Missing `tenant_id` on HTTP | The API requires a tenant unless host middleware binds it | Supply a tenant or use `cv.WithIdentity` |
 | Excluded document type `"Will Codicil"` | `ErrKICAExcludedDocument` | Use a paper/wet-ink process for excluded categories |
-| Signing before `SendEnvelope` | `ErrInvalidSigningToken` (no token hash exists) | Send first, then sign |
-| Forgetting `verification_code` for OTP | Error from `Sign` | Supply the code the recipient received |
+| Signing before `SendEnvelope` | The envelope is still in draft | Send first, then sign |
+| Configuring OTP without proof verification | `ErrSignerVerificationUnavailable` | Wire `Config.VerifySigner` and submit the recipient's proof |
 | Expecting the library to email signers | Nothing is emailed | Send the link from your own application |
 | Expecting a SignuDoc server to appear | It never does | Use native signing or deploy SignuDoc separately |
 

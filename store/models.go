@@ -138,7 +138,7 @@ type SignatureField struct {
 	Options  []string  `json:"options,omitempty"`
 }
 
-// CryptographicSeal provides tamper-evident KICA Section 83P proof on a completed envelope.
+// CryptographicSeal records an Ed25519 seal over the document and signing transcript.
 type CryptographicSeal struct {
 	Version        int       `json:"version,omitempty"`
 	Algorithm      string    `json:"algorithm"`
@@ -148,7 +148,7 @@ type CryptographicSeal struct {
 	TranscriptSHA  string    `json:"transcript_sha256"`
 	SignatureB64   string    `json:"signature_b64"`
 	SealedAt       time.Time `json:"sealed_at"`
-	KICACompliant  bool      `json:"kica_compliant"`
+	KICACompliant  bool      `json:"kica_compliant"` // Historical field retained in signed payloads.
 	StandardRef    string    `json:"standard_ref"`
 }
 
@@ -292,19 +292,21 @@ const (
 
 // CrossBorderTransfer records a §48–§49 cross-border personal data transfer evaluation.
 type CrossBorderTransfer struct {
-	ID                 string            `json:"id"`
-	TenantID           string            `json:"tenant_id"`
-	SourceCountry      string            `json:"source_country"`
-	DestinationCountry string            `json:"destination_country"`
-	RecipientName      string            `json:"recipient_name"`
-	DataCategories     []string          `json:"data_categories,omitempty"`
-	SensitiveData      bool              `json:"sensitive_data"`
-	Mechanism          TransferMechanism `json:"mechanism"`
-	ConsentID          string            `json:"consent_id,omitempty"`
-	DPIAID             string            `json:"dpia_id,omitempty"`
-	Approved           bool              `json:"approved"`
-	RejectionReason    string            `json:"rejection_reason,omitempty"`
-	CreatedAt          time.Time         `json:"created_at"`
+	ID                  string            `json:"id"`
+	TenantID            string            `json:"tenant_id"`
+	SourceCountry       string            `json:"source_country"`
+	DestinationCountry  string            `json:"destination_country"`
+	RecipientName       string            `json:"recipient_name"`
+	SubjectID           string            `json:"subject_id,omitempty"`
+	DataCategories      []string          `json:"data_categories,omitempty"`
+	SensitiveData       bool              `json:"sensitive_data"`
+	Mechanism           TransferMechanism `json:"mechanism"`
+	ConsentID           string            `json:"consent_id,omitempty"`
+	DPIAID              string            `json:"dpia_id,omitempty"`
+	SafeguardsReference string            `json:"safeguards_reference,omitempty"`
+	Approved            bool              `json:"approved"`
+	RejectionReason     string            `json:"rejection_reason,omitempty"`
+	CreatedAt           time.Time         `json:"created_at"`
 }
 
 // RetentionPolicy defines a storage-limitation schedule under DPA §25 & Reg. 35.
@@ -336,7 +338,7 @@ type ComplianceLicense struct {
 	Status           string    `json:"status"` // active, expiring_soon, expired, revoked
 }
 
-// AuditEntry is a single hash-chained, PII-redacted record in the immutable audit log.
+// AuditEntry is a hash-chained audit record with redacted details.
 type AuditEntry struct {
 	HashVersion     int            `json:"hash_version,omitempty"`
 	Sequence        int64          `json:"sequence"`

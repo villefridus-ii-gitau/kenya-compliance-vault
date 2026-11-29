@@ -98,7 +98,8 @@ func (s *ReadinessService) Check(ctx context.Context, tenantID string) (*Readine
 	}
 
 	// 3. Check Section 43 72h breach SLAs
-	breaches, err := s.store.ListBreaches(ctx, store.Filter{TenantID: tenantID})
+	filter := store.Filter{TenantID: tenantID, ExactTenant: true}
+	breaches, err := s.store.ListBreaches(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +181,7 @@ func (s *ReadinessService) Check(ctx context.Context, tenantID string) (*Readine
 	}
 
 	// 6. Track blocked cross-border transfers
-	transfers, err := s.store.ListTransfers(ctx, store.Filter{TenantID: tenantID})
+	transfers, err := s.store.ListTransfers(ctx, filter)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -12,6 +13,9 @@ import (
 func buildCLI(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "kenya-compliance-vault")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", bin, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cli failed: %v\n%s", err, out)
@@ -48,6 +52,7 @@ func TestCLIMisspelledDialectFailsLoudly(t *testing.T) {
 // Stray arguments, blank tenants and contradictory DB flags must fail before
 // any command runs, rather than being silently ignored.
 func TestCLIFlagCombinationValidation(t *testing.T) {
+	t.Setenv("KCV_DB_DSN", "")
 	bin := buildCLI(t)
 	cases := []struct {
 		name string
@@ -59,6 +64,9 @@ func TestCLIFlagCombinationValidation(t *testing.T) {
 		{"memory with dsn", []string{"serve", "--db-dialect", "memory", "--db-dsn", "ignored.db", "--addr", ":0"}, "--db-dsn"},
 		{"migrate memory", []string{"migrate", "--db-dialect", "memory", "--db-dsn", "ignored.db"}, "persistent --db-dialect"},
 		{"empty addr", []string{"serve", "--addr", "  "}, "--addr"},
+		{"explicit remote listener", []string{"serve", "--db-dialect", "memory", "--addr", ":0"}, "--allow-remote"},
+		{"missing postgres DSN", []string{"serve", "--db-dialect", "postgres"}, "--db-dsn"},
+		{"missing audit target", []string{"verify-audit"}, "--db-dsn"},
 		{"empty envelope", []string{"verify-seal", "--envelope", "  "}, "--envelope"},
 	}
 	for _, tc := range cases {

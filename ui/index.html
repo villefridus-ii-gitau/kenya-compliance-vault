@@ -16,7 +16,7 @@
     pre { background:#09101d; border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; max-height:280px; font-size:0.78rem; }
   </style>
 </head>
-<body>
+<body data-api-prefix="">
   <h1>Kenya Compliance Vault — ODPC DPA 2019 &amp; SignuDoc E-Sign Studio</h1>
   <p class="sub">Self-hosted Kenya DPA 2019 / ODPC compliance engine, KICA §83P e-signatures, AES-256-GCM vault, and hash-chained audit verification.</p>
 
@@ -53,24 +53,20 @@
   </div>
 
   <script>
-    function escapeHtml(str) {
-      return String(str ?? '')
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
+    const apiPrefix = document.body.dataset.apiPrefix;
 
     async function checkReadiness() {
       const t = encodeURIComponent(document.getElementById('tenantInput').value || 'default');
       const [r1, r2] = await Promise.all([
-        fetch('/v1/compliance/readiness?tenant_id=' + t).then(r => r.json()),
-        fetch('/v1/audit/verify?tenant_id=' + t).then(r => r.json())
+        fetch(apiPrefix + '/v1/compliance/readiness?tenant_id=' + t).then(r => r.json()),
+        fetch(apiPrefix + '/v1/audit/verify?tenant_id=' + t).then(r => r.json())
       ]);
       document.getElementById('readinessOut').textContent = JSON.stringify({ readiness: r1, audit_chain: r2 }, null, 2);
     }
 
     async function runRedact() {
       const payload = JSON.parse(document.getElementById('redactInput').value);
-      const res = await fetch('/v1/redact', {
+      const res = await fetch(apiPrefix + '/v1/redact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ payload })
@@ -79,7 +75,7 @@
     }
 
     async function grantConsent() {
-      const res = await fetch('/v1/consents', {
+      const res = await fetch(apiPrefix + '/v1/consents', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -93,7 +89,7 @@
     }
 
     async function runVerify() {
-      const res = await fetch('/v1/verify/run', {
+      const res = await fetch(apiPrefix + '/v1/verify/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tenant_id: document.getElementById('tenantInput').value || 'studio-verify' })

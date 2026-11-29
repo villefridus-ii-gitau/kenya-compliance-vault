@@ -22,12 +22,24 @@ func WithIdentity(ctx context.Context, tenantID, actorID string) context.Context
 	return context.WithValue(ctx, identityKey{}, identity{tenantID: tenantID, actorID: actorID})
 }
 
+func (i identity) valid() bool {
+	return strings.TrimSpace(i.tenantID) != "" && len(i.tenantID) <= 128 && strings.TrimSpace(i.actorID) != ""
+}
+
 func (s *Server) scope(w http.ResponseWriter, r *http.Request, tenantID *string, actorID *string) bool {
-	query := r.URL.Query()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query parameters")
+		return false
+	}
+	if len(query["tenant_id"]) > 1 {
+		writeError(w, http.StatusBadRequest, "only one tenant_id is allowed")
+		return false
+	}
 	qTenant := query.Get("tenant_id")
 	trusted, bound := r.Context().Value(identityKey{}).(identity)
 	if bound {
-		if strings.TrimSpace(trusted.tenantID) == "" || strings.TrimSpace(trusted.actorID) == "" {
+		if !trusted.valid() {
 			writeError(w, http.StatusUnauthorized, "authenticated tenant and actor are required")
 			return false
 		}
@@ -54,10 +66,6 @@ func (s *Server) scope(w http.ResponseWriter, r *http.Request, tenantID *string,
 		if actorID != nil && *actorID == "" {
 			*actorID = query.Get("actor_id")
 		}
-	}
-	if len(query["tenant_id"]) > 1 {
-		writeError(w, http.StatusBadRequest, "only one tenant_id is allowed")
-		return false
 	}
 	if strings.TrimSpace(*tenantID) == "" || len(*tenantID) > 128 {
 		writeError(w, http.StatusBadRequest, "tenant_id must contain between 1 and 128 bytes")

@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,8 +30,21 @@ func main() {
 	}))
 	defer sdMock.Close()
 
-	whSecret := "whsec_demo_secret"
+	whSecret := "legacy_demo_webhook_secret"
+	demoProof, err := crypto.RandomToken(8)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var challenge esign.SignerChallenge
 	v, err := sdk.NewVault(sdk.Config{
+		// The example uses an in-process proof. The host application supplies
+		// its own verifier and securely delivers proof to the signer.
+		VerifySigner: func(_ context.Context, received esign.SignerChallenge, proof string) error {
+			if received != challenge || subtle.ConstantTimeCompare([]byte(proof), []byte(demoProof)) != 1 {
+				return esign.ErrSignerVerificationFailed
+			}
+			return nil
+		},
 		SignuDoc: &esign.SignuDocConfig{
 			BaseURL:       sdMock.URL,
 			APIKey:        "sdk_demo_key",
@@ -42,9 +56,10 @@ func main() {
 	}
 	defer v.Close()
 
+	pdf := []byte("%PDF-1.4\nGoval Care Contract\n%%EOF")
 	doc, err := v.UploadDocument(ctx, vault.UploadDocumentRequest{
 		TenantID: "gck", OwnerID: "P10023", Category: "care_agreement",
-		FileName: "care_plan_contract.pdf", Data: []byte("%PDF-1.4\nGoval Care Contract\n%%EOF"),
+		FileName: "care_plan_contract.pdf", Data: pdf,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -79,24 +94,43 @@ func main() {
 		log.Fatal(err)
 	}
 
-	sent, _ := v.ESign.SendEnvelope(ctx, "gck", env.ID, "coord1")
-	_, _ = v.ESign.Sign(ctx, esign.SignRequest{
+	challenge = esign.SignerChallenge{TenantID: "gck", EnvelopeID: env.ID, SignerID: "patient", Method: "otp"}
+	sent, err := v.ESign.SendEnvelope(ctx, "gck", env.ID, "coord1")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := v.ESign.Sign(ctx, esign.SignRequest{
 		TenantID: "gck", EnvelopeID: env.ID, SignerID: "patient", Token: sent.SignerTokens["patient"],
-		VerificationCode: "918273", FieldValues: map[string]any{"chk_p": true}, SignatureText: "Jane Wanjiku",
-	})
-	_, _ = v.ESign.Sign(ctx, esign.SignRequest{
+		VerificationCode: demoProof, FieldValues: map[string]any{"chk_p": true}, SignatureText: "Jane Wanjiku",
+	}); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := v.ESign.Sign(ctx, esign.SignRequest{
 		TenantID: "gck", EnvelopeID: env.ID, SignerID: "caregiver", Token: sent.SignerTokens["caregiver"], SignatureText: "Grace Mutua",
-	})
-	done, _ := v.ESign.Sign(ctx, esign.SignRequest{
+	}); err != nil {
+		log.Fatal(err)
+	}
+	done, err := v.ESign.Sign(ctx, esign.SignRequest{
 		TenantID: "gck", EnvelopeID: env.ID, SignerID: "admin", Token: sent.SignerTokens["admin"], SignatureText: "Dr. Kamau",
 	})
-	cert, _ := v.ESign.GetCertificate(ctx, "gck", env.ID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	verified, err := v.ESign.VerifySeal(ctx, "gck", env.ID)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !verified.Valid {
+		log.Fatal(verified.Reason)
+	}
 	fmt.Printf("2. Native envelope %s status=%s algorithm=%s valid=%v\n",
-		done.ID, done.Status, done.Seal.Algorithm, cert["verification"].(*esign.SealVerification).Valid)
+		done.ID, done.Status, done.Seal.Algorithm, verified.Valid)
 
 	// 3. External NYLLON-SOFTWARE/SignuDoc dispatch + signed webhook ingest
-	extEnv, err := v.SignuDoc.SendToSignuDoc(ctx, "gck", doc, []byte("%PDF-1.4"), "External SignuDoc Agreement", "care_agreement",
-		[]store.Signer{{ID: "s1", Name: "Jane", Email: "jane@example.ke", Order: 1}}, nil, "coord1")
+	extEnv, err := v.SignuDoc.SendToSignuDoc(ctx, "gck", doc, pdf, "External SignuDoc Agreement", "care_agreement",
+		[]store.Signer{{ID: "s1", Name: "Jane", Email: "jane@example.ke", Order: 1}},
+		[]store.SignatureField{{Type: store.FieldSignature, SignerID: "s1", Page: 1, Width: 0.2, Height: 0.1}},
+		"coord1")
 	if err != nil {
 		log.Fatal(err)
 	}

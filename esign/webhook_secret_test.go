@@ -20,7 +20,7 @@ func TestWebhookRequiresConfiguredSecret(t *testing.T) {
 		t.Fatalf("unsigned webhook must be rejected when no secret is configured, got %v", err)
 	}
 
-	secret := "whsec_required"
+	secret := "legacy_webhook_secret"
 	configured := NewSignuDocClient(SignuDocConfig{WebhookSecret: secret}, st, audit.NewLogger(st))
 	if _, err := configured.VerifyAndIngestWebhook(ctx, "", body); !errors.Is(err, ErrInvalidWebhookSignature) {
 		t.Fatalf("missing signature must be rejected, got %v", err)

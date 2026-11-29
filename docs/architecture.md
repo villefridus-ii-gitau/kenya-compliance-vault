@@ -37,17 +37,18 @@ set of aliases and thin wrappers, not a duplicate implementation.
 
 1. `UploadDocument` validates file name, data size (≤32 MiB), classification and
    negative retention days.
-2. A random ID (`doc_<hex>`) and a sanitized blob key
-   (`tenant/doc_ID_filename`) are created. A tenant like `"../escape"` becomes a
-   harmless path component.
+2. A random ID (`doc_<hex>`) supplies the blob key (`documents/doc_<hex>`).
+   Tenant and filename remain in the metadata record.
 3. `Blobs.Put` encrypts the bytes with AES-256-GCM (random nonce prepended),
-   computes the plaintext SHA-256, and writes a `.sha256` sidecar.
+   and computes the plaintext SHA-256. Local storage writes the digest and
+   data together through a temporary file and rename.
 4. Metadata is saved via `Store.SaveDocument`.
-5. An audit event is appended: PII in `Details` is redacted first, then hashed
-   into the chain.
+5. The vault attempts to append an audit event after the metadata commit.
+   It redacts sensitive fields in `Details` before hashing the entry.
 
-`DownloadDocument` reverses this and fails with `ErrBlobTampered` if decryption
-or the sidecar hash check fails.
+`DownloadDocument` validates the tenant, decryption, digest and metadata,
+then records an audit entry before returning plaintext.
+The HTTP handler encodes the download in bounded chunks.
 
 ## What happens when you sign
 
@@ -59,7 +60,8 @@ or the sidecar hash check fails.
    the plaintext tokens once.
 3. `ESign.Sign` validates token, order, verification code and required fields,
    records the signature hash, advances the workflow, and on completion builds
-   the Ed25519 seal over `documentSHA|transcriptSHA`.
+   the Ed25519 seal over a versioned record containing the document hash,
+   transcript hash, and key metadata.
 4. `VerifySeal` re-reads the document blob, recomputes both hashes and verifies
    the signature with the configured public key.
 
@@ -69,15 +71,18 @@ See [E-signatures & SignuDoc](esign-signudoc.md) for the full walkthrough.
 
 Each `AuditEntry` contains a sequence number, tenant, timestamp (microsecond
 precision), actor and role, action, resource type/id, outcome, IP address,
-previous hash and redacted details. The entry hash is SHA-256 over a canonical
-string of all those fields. The first entry's `PrevHash` is `GENESIS`; each
-later entry links to the previous `EntryHash`.
+previous hash and redacted details. Version 2 hashes the JSON encoding of the
+entry with `entry_hash` cleared. The first entry's `PrevHash` is `GENESIS`.
+Each later entry links to its predecessor. The verifier also recognizes
+legacy delimiter-based entries.
 
-Writes are serialised per tenant with a mutex, so concurrent tenants do not
-block each other but entries within a tenant stay strictly ordered.
+Each logger serializes writes through a fixed set of tenant locks. The SQL
+audit migration creates a unique `(tenant_id, seq)` index, and the logger
+retries sequence conflicts between processes.
 `Audit.VerifyChain` walks all entries and reports the first broken sequence,
 prev-hash mismatch or recomputed-hash mismatch. `Readiness.Check` and the
-verification runner both use it.
+verification runner both use it. Persist a verified head separately to
+monitor truncation and whole-chain rewrites. [Audit continuity](security.md#verify-tenant-data-and-audit-continuity)
 
 ## Persistence topologies
 
@@ -113,10 +118,17 @@ schema. `v.Close()` never closes a `*sql.DB` you supplied.
 v, err := cv.OpenVault(cv.DialectSQLite, "/var/lib/kcv/vault.db")
 ```
 
-`OpenVault` uses a dedicated connection, `kcv_` prefix and auto-migration.
-PostgreSQL and MySQL drivers are registered for you by the module root. An
-empty DSN is rejected; use `":memory:"` if you explicitly want ephemeral
-SQLite.
+`OpenVault` uses a dedicated connection, `kcv_` prefix, auto-migration, and
+memory-backed blobs. For durable documents, use `cv.NewContext` with the
+database, blob and key configuration described in the setup guide. PostgreSQL
+and MySQL drivers are registered by the module root. Use `":memory:"` to
+experiment with ephemeral SQLite. [Persistent setup](getting-started.md#4-persist-data)
+
+Automatic migrations support SQLite, PostgreSQL and MySQL/MariaDB. Oracle and
+SQL Server dialect options are available for callers supplying a driver and
+their own schema. The migrations create indexes for tenant list queries,
+subject lookups and external envelope IDs. A dedicated SQLite store allows
+one open connection per database handle.
 
 ### 4. Split audit database
 
@@ -148,24 +160,27 @@ type CollectionStore interface {
 ```
 
 Wrap it with `nosql.NewStore("mongodb", cs)` and pass it as `Config.Store`.
-`nosql.NewMemoryStore()` is the in-memory implementation used by tests. A nil
-backend is replaced with a stub returning `store.ErrNotConfigured` rather than
-panicking.
+`nosql.NewMemoryStore()` is the in-memory implementation used by tests.
+For a generic backend, the adapter scans collections for list operations.
+Use one writer for the generic backend. Implement an indexed `store.Store`
+with conditional updates and atomic tenant/sequence uniqueness when multiple
+processes write to the same records.
 
 ## Blob storage
 
 | Implementation | Notes |
 |---|---|
 | `storage/memory` | Thread-safe map; optional AES-256-GCM; SHA-256 verification |
-| `storage/local` | `os.Root` confines all access to `RootDir`, including symlink targets; creates `0o600` files and a `.sha256` sidecar |
+| `storage/local` | `os.Root` confines access to `RootDir`. New files use mode `0o600` and contain a digest header followed by the blob. Reads also accept the older sidecar format |
 
 Choose local storage with `BlobDir` or `--blob-dir`. Both implementations reject
 empty keys and blobs larger than `storage.MaxBlobBytes` (32 MiB).
 
 ## Encryption keys and signing keys
 
-- `Config.EncryptionKey` must be exactly 32 bytes or empty (random key).
-  Persist it in your secret manager; rotating it requires re-encrypting blobs.
+- `Config.EncryptionKey` must contain 32 bytes when using `BlobDir`. An
+  in-memory vault can generate its own key. Store persistent keys in your
+  secret manager and re-encrypt existing blobs when rotating them.
 - `Config.SigningPrivKey`/`SigningPubKey` are Ed25519. Supplying only the private
   key derives the public key. A wrong-sized key or mismatched pair is rejected
   at construction so seals are always verifiable.
@@ -195,13 +210,20 @@ Other guards:
 `httptest` server around your handler. It checks health, typo suggestions,
 consent guards, upload, KICA exclusion, sign+seal, transfer guard, audit chain
 and readiness, then returns a structured report. The CLI `verify` command uses
-it, as does `POST /v1/verify/run`.
+it. The HTTP `POST /v1/verify/run` endpoint runs the suite against temporary
+in-memory data.
 
 ## Building and testing
 
 ```bash
 go vet ./...
 go test -race -count=1 ./...
+govulncheck ./...
 node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
 (cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests -v)
 ```
+
+For database conformance, set `KCV_TEST_POSTGRES_DSN` or `KCV_TEST_MYSQL_DSN`
+to a disposable database and run `go test -count=1 -v ./store`. The test
+creates and removes prefixed tables. The MySQL test also covers migration from
+a case-insensitive audit tenant column.

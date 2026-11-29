@@ -1,27 +1,28 @@
 # Kenya DPA 2019 / ODPC workflows
 
-This guide explains each compliance workflow, what the library stores, and what
-it computes for you. It is an engineering reference, not legal advice.
+The vault stores evidence, computes deadlines, and reports the results of its
+configured checks. The host application verifies the evidence and determines
+the requirements for each workflow. [Kenya Data Protection Act, 2019](https://odpc.go.ke/wp-content/uploads/2024/02/TheDataProtectionAct__No24of2019.pdf)
 
 ## Statutory alignment at a glance
 
 | Capability | Legal basis | Service / endpoint |
 |---|---|---|
 | Consent capture and withdrawal | DPA §§2, 32, 33 | `v.Consent`, `POST /v1/consents` |
-| Data subject requests and portability | DPA §§26–36, Regs 2021 | `v.DSAR`, `/v1/dsar` |
+| Data subject requests and portability | DPA §§26–40, General Regulations 7–12 | `v.DSAR`, `/v1/dsar` |
 | Breach reporting and ODPC notice | DPA §43 | `v.Breach`, `/v1/breaches` |
 | Cross-border transfer guard | DPA §§48–49 | `v.Transfer`, `/v1/transfers/evaluate` |
 | Retention, legal holds, disposal, licence alerts | DPA §25, Reg. 35 | `v.Retention`, `/v1/retention/*` |
-| Immutable audit trail | DPA §§25, 41 | `v.Audit`, `/v1/audit` |
+| Hash-chained audit trail | DPA §§25, 41 | `v.Audit`, `/v1/audit` |
 | PII/PHI redaction | DPA §25, §41 | `redaction` package, `POST /v1/redact` |
-| E-signatures | KICA §§83B, 83P | `v.ESign`, `/v1/envelopes` |
+| E-signature evidence | KICA §§83B, 83O–83P | `v.ESign`, `/v1/envelopes` |
 | Overall readiness score | DPA 2019 / ODPC | `v.Readiness`, `GET /v1/compliance/readiness` |
 
 ---
 
 ## 1. Consent (DPA §§32–33)
 
-An explicit consent record proves that processing was lawful. Required fields:
+An explicit consent record captures the evidence supplied by your application. Required fields are
 `subject_id`, `purpose`, `policy_version`. Defaults: `subject_type: "patient"`,
 `lawful_basis: "consent"`, `proof_method: "explicit_affirmative"`.
 
@@ -33,9 +34,11 @@ rec, err := v.Consent.Grant(ctx, odpc.GrantConsentRequest{
 })
 ```
 
-For a child (`IsMinor: true`), `GuardianID`, `GuardianName` and
+For a child (`IsMinor: true` or `SubjectType: "child"`), `GuardianID`, `GuardianName` and
 `GuardianRelation` are mandatory; otherwise `ErrGuardianConsentRequired` is
-returned (`422` over HTTP). Negative `expires_in_days` is rejected.
+returned (`422` over HTTP). `expires_in_days` accepts 0–36,500 days, with
+0 meaning the grant has no expiry date. The host verifies age and guardian
+authority before recording consent.
 
 Check and withdraw:
 
@@ -44,22 +47,26 @@ ok, rec, err := v.Consent.HasValidConsent(ctx, "gck", "patient-1", "home_care")
 _, err = v.Consent.Withdraw(ctx, "gck", rec.ID, "admin")
 ```
 
-`HasValidConsent` only returns `true` for an active, unexpired grant; it marks
-expired records as `expired` as it encounters them. Every grant/withdrawal is
-audited with the actor, subject, purpose and policy version (PII-redacted).
+`HasValidConsent` checks the exact tenant, subject, purpose, and expiry
+without changing the stored record. Consent mutations attempt to append an
+audit event after saving the grant or withdrawal.
 
 ---
 
-## 2. DSAR rights (DPA §§26–36)
+## 2. DSAR rights
 
 | Right | Value | Deadline |
 |---|---|---|
 | Access | `access` | 7 days |
-| Objection | `objection` | 7 days |
+| Objection | `objection` | 14 days |
 | Rectification | `rectification` | 14 days |
 | Erasure | `erasure` | 14 days |
 | Restriction | `restriction` | 14 days |
-| Portability | `portability` | 14 days |
+| Portability | `portability` | 30 days |
+
+These are fulfillment deadlines used for new requests. Regulated refusal
+notices and extensions have separate rules. Existing records keep their stored
+`due_at` value. [Data Protection (General) Regulations, regulations 7–12](https://www.odpc.go.ke/wp-content/uploads/2024/03/THE-DATA-PROTECTION-GENERAL-REGULATIONS-2021-1.pdf)
 
 Aliases such as `delete`, `rectify`, `object`, `restrict` and `ACCESS` are
 normalized; unknown rights are rejected with a suggestion.
@@ -71,16 +78,15 @@ req, err := v.DSAR.Submit(ctx, odpc.SubmitDSARRequest{
 // req.DueAt is computed automatically.
 
 _, err = v.DSAR.Complete(ctx, "gck", req.ID, "export provided", nil, "admin")
-_, err = v.DSAR.Reject(ctx, "gck", req.ID, "statutory exemption applies", "admin")
 
 pkg, err := v.DSAR.BuildPortabilityExport(ctx, "gck", "patient-1")
 overdue, err := v.DSAR.ListOverdue(ctx, "gck", time.Now().UTC())
 ```
 
 The portability package is a map with `schema: "ke.odpc.data-portability.v1"`,
-`generated_at`, `tenant_id`, `subject_id`, `consents`, `documents` and
-`dsar_history`. Statuses: `received`, `in_review`, `completed`, `rejected`.
-Overdue open requests reduce the readiness score.
+`generated_at`, `tenant_id`, `subject_id`, `consents`, document metadata and
+`dsar_history`. Authorize the identified subject and review the records before
+delivery. Overdue open requests reduce the readiness score.
 
 ---
 
@@ -97,7 +103,7 @@ _, err = v.Breach.NotifyODPC(ctx, "gck", inc.ID, "admin")
 notice, err := v.Breach.GenerateODPCNotice(ctx, "gck", inc.ID)
 ```
 
-Deadlines derived from `discovered_at`:
+The tracker computes these deadlines from `discovered_at`.
 - `processor_notify_by` = discovery + 48 hours.
 - `odpc_notify_by` = discovery + 72 hours.
 
@@ -109,9 +115,11 @@ rejected.
 
 The generated notice includes the authority, statutory basis, incident ID,
 nature of breach, data categories, affected count, risk level, discovery time,
-the 72-hour deadline, whether notification was within SLA, and the high-risk
-subject-notice requirement. Unnotified and overdue breaches appear in the
-readiness report.
+the 72-hour deadline, whether notification was within SLA, and a
+subject-notice flag set by the recorded risk level. Use the incident facts
+to assess the notification triggers and any exceptions. `NotifyODPC` and
+`NotifySubjects` record dispatch performed by the host application.
+[Kenya Data Protection Act, section 43](https://odpc.go.ke/wp-content/uploads/2024/02/TheDataProtectionAct__No24of2019.pdf)
 
 ---
 
@@ -121,22 +129,24 @@ readiness report.
 tr, err := v.Transfer.EvaluateAndRecord(ctx, odpc.EvaluateTransferRequest{
     TenantID: "gck", DestinationCountry: "US", RecipientName: "Cloud Vendor",
     SensitiveData: true, Mechanism: store.MechanismSCC, DPIAID: "dpia-7",
+    SubjectID: "patient-1", ConsentID: consent.ID,
+    SafeguardsReference: "confirmed-safeguards-7",
     ActorID: "admin",
 })
 ```
 
-If the destination is `KE`, the mechanism becomes `domestic` and the transfer is
-approved. Otherwise:
+Destination `KE` is recorded as `domestic`. Outbound evaluations accept
+`adequate_safeguards`, `standard_contractual_clauses` (`scc`),
+`binding_corporate_rules` (`bcr`), `explicit_consent`, `contract_necessity`,
+`public_interest`, and `legal_claims`.
 
-| Mechanism | Value | Extra requirement |
-|---|---|---|
-| Adequate safeguards / ODPC adequacy | `adequate_safeguards` | None |
-| Standard contractual clauses | `standard_contractual_clauses` (`scc`) | DPIA for sensitive data |
-| Binding corporate rules | `binding_corporate_rules` (`bcr`) | DPIA for sensitive data |
-| Explicit consent | `explicit_consent` | Active `consent_id` |
-| Contract necessity | `contract_necessity` | DPIA for sensitive data |
-| Public interest | `public_interest` | DPIA for sensitive data |
-| Legal claims | `legal_claims` | DPIA for sensitive data |
+Sensitive outbound transfers require a `safeguards_reference` for confirmed
+appropriate safeguards and active consent for the exact `tenant_id` and
+`subject_id`. The `explicit_consent` mechanism checks the same consent for
+any outbound transfer. `dpia_id` records supporting evidence. The operator
+verifies the actual safeguards, confirms the consent covers the proposed
+recipient, destination and purpose, and documents any applicable risks.
+[Kenya Data Protection Act, sections 48–49](https://odpc.go.ke/wp-content/uploads/2024/02/TheDataProtectionAct__No24of2019.pdf)
 
 A blocked transfer is still **saved with `approved: false` and a
 `rejection_reason`** and returns `ErrCrossBorderTransferBlocked`. This keeps an
@@ -161,8 +171,9 @@ _, err = v.Retention.ReleaseLegalHold(ctx, "gck", doc.ID, "admin")
 
 `disposal_action` accepts `delete`, `anonymize`, `archive` plus aliases
 (`destroy`, `anonymise`, `retain`). Policies require a name and positive
-`retention_days`. Disposal deletes the encrypted blob and records
-`disposed_at`; it refuses while `legal_hold` is true (`ErrLegalHoldActive`).
+`retention_days`. The delete action removes the encrypted blob and records
+`disposed_at` after the deadline, provided no legal hold is active. Integrate
+archival and anonymization workflows in the host application.
 
 Licences:
 
@@ -220,7 +231,8 @@ See [Architecture & storage](architecture.md) for the hash-chain construction.
 | `BLOCKED_TRANSFERS_RECORDED` | Blocked transfers (info) |
 
 The score is clamped at 0. CLI `compliance-check` exits `2` when
-`compliant: false`.
+`compliant: false`. Interpret the result as the outcome of the checks listed
+above and verify other requirements in the host application's controls.
 
 ---
 
@@ -238,7 +250,8 @@ POST /v1/breaches
 
 POST /v1/transfers/evaluate
 {"tenant_id":"gck","destination_country":"US","recipient_name":"Vendor",
- "sensitive_data":true,"mechanism":"scc","dpia_id":"dpia-7"}
+ "sensitive_data":true,"mechanism":"scc","subject_id":"patient-1",
+ "consent_id":"con_1","safeguards_reference":"confirmed-safeguards-7"}
 
 GET /v1/compliance/readiness?tenant_id=gck
 ```

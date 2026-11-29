@@ -105,7 +105,7 @@ export function normalizeChoice(
     throw new SDKValidationError(`${field} is required`);
   }
   let candidate = canonicalizeValue(value);
-  if (aliases[candidate] !== undefined) candidate = canonicalizeValue(aliases[candidate]);
+  if (Object.hasOwn(aliases, candidate)) candidate = canonicalizeValue(aliases[candidate]);
   for (const option of allowed) {
     if (canonicalizeValue(option) === candidate) return option;
   }
@@ -131,6 +131,12 @@ function requireText(field: string, value: unknown): string {
   return value.trim();
 }
 
+function envelopeSegment(value: string): string {
+  const id = requireText('envelope_id', value);
+  if (id === '.' || id === '..') throw new SDKValidationError('envelope_id must be a record identifier');
+  return encodeURIComponent(id);
+}
+
 function requireObject(field: string, value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new SDKValidationError(`${field} must be a JSON object`);
@@ -154,23 +160,46 @@ export interface ReadinessReport {
   findings: Array<{ severity: string; code: string; reference: string; message: string }>;
 }
 
+export interface ClientOptions {
+  headers?: HeadersInit;
+  timeoutMs?: number;
+}
+
+const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+
 export class KenyaComplianceVaultClient {
   private readonly baseUrl: string;
+  private readonly headers: Headers;
+  private readonly timeoutMs: number;
 
-  constructor(baseUrl: string = 'http://localhost:8090') {
+  constructor(baseUrl: string = 'http://localhost:8090', options: ClientOptions = {}) {
     if (typeof baseUrl !== 'string' || baseUrl.trim() === '') {
       throw new SDKValidationError('baseUrl is required');
     }
     let parsed: URL;
+    const address = baseUrl.trim();
+    if (!/^https?:\/\//i.test(address) || /[\x00-\x20\x7f]/.test(address)) {
+      throw new SDKValidationError('baseUrl must be an absolute http:// or https:// URL');
+    }
     try {
-      parsed = new URL(baseUrl.trim());
+      parsed = new URL(address);
     } catch {
-      throw new SDKValidationError(`baseUrl ${JSON.stringify(baseUrl)} is not a valid URL`);
+      throw new SDKValidationError('baseUrl is not a valid URL');
     }
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.host === '') {
-      throw new SDKValidationError(`baseUrl must be an absolute http:// or https:// URL (got ${JSON.stringify(baseUrl)})`);
+      throw new SDKValidationError('baseUrl must be an absolute http:// or https:// URL');
     }
-    this.baseUrl = baseUrl.trim().replace(/\/+$/, '');
+    if (parsed.username || parsed.password || address.includes('?') || address.includes('#')) {
+      throw new SDKValidationError('baseUrl must not contain credentials, a query, or a fragment');
+    }
+    this.baseUrl = parsed.href.replace(/\/+$/, '');
+    this.headers = new Headers(options.headers);
+    this.headers.set('Accept', 'application/json');
+    this.headers.set('Content-Type', 'application/json');
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 2_147_483_647) {
+      throw new SDKValidationError('timeoutMs must be a positive integer of at most 2147483647');
+    }
   }
 
   async health(): Promise<Record<string, unknown>> {
@@ -194,18 +223,11 @@ export class KenyaComplianceVaultClient {
     const ownerId = requireText('owner_id', inputObj.owner_id);
     const fileName = requireText('file_name', inputObj.file_name);
     const encoded = requireText('content_base64', inputObj.content_base64);
+    if (encoded.length >= MAX_REQUEST_BODY_BYTES) {
+      throw new SDKValidationError('document cannot fit in the 32 MiB HTTP request limit as base64');
+    }
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
       throw new SDKValidationError('content_base64 must be valid standard base64');
-    }
-    if (typeof atob === 'function') {
-      let decoded = '';
-      try {
-        decoded = atob(encoded);
-      } catch {
-        throw new SDKValidationError('content_base64 must be valid standard base64');
-      }
-      if (decoded.length === 0) throw new SDKValidationError('document data must not be empty');
-      if (decoded.length > 32 * 1024 * 1024) throw new SDKValidationError('document exceeds the 32 MiB limit');
     }
     const classification = normalizeChoice(
       'classification',
@@ -229,13 +251,13 @@ export class KenyaComplianceVaultClient {
     normalized.subject_id = requireText('subject_id', input.subject_id);
     normalized.purpose = requireText('purpose', input.purpose);
     normalized.policy_version = requireText('policy_version', input.policy_version);
-    if (input.is_minor === true) {
+    if (input.subject_type !== undefined) {
+      normalized.subject_type = normalizeChoice('subject_type', input.subject_type as string, SUBJECT_TYPES, { minor: 'child' });
+    }
+    if (input.is_minor === true || normalized.subject_type === 'child') {
       for (const field of ['guardian_id', 'guardian_name', 'guardian_relation']) {
         normalized[field] = requireText(field, input[field]);
       }
-    }
-    if (input.subject_type !== undefined) {
-      normalized.subject_type = normalizeChoice('subject_type', input.subject_type as string, SUBJECT_TYPES);
     }
     if (input.lawful_basis !== undefined) {
       normalized.lawful_basis = normalizeChoice('lawful_basis', input.lawful_basis as string, LAWFUL_BASES);
@@ -259,7 +281,7 @@ export class KenyaComplianceVaultClient {
     const input = requireObject('envelope payload', payload);
     const normalized: Record<string, unknown> = { ...input };
     const docType = canonicalizeValue(String(input.document_type ?? ''));
-    if (DOCUMENT_TYPE_ALIASES[docType] !== undefined) normalized.document_type = DOCUMENT_TYPE_ALIASES[docType];
+    if (Object.hasOwn(DOCUMENT_TYPE_ALIASES, docType)) normalized.document_type = DOCUMENT_TYPE_ALIASES[docType];
     else normalized.document_type = docType;
     if (KICA_EXCLUDED_DOCUMENT_TYPES.has(docType) || KICA_EXCLUDED_DOCUMENT_TYPES.has(normalized.document_type as string)) {
       throw new SDKValidationError(`KICA §83B prohibits e-signatures on document_type=${JSON.stringify(String(input.document_type))}`);
@@ -301,28 +323,28 @@ export class KenyaComplianceVaultClient {
 
   async sendEnvelope(tenantId: string, envelopeId: string, actorId: string = 'api'): Promise<Record<string, unknown>> {
     const tenant = requireText('tenant_id', tenantId);
-    const id = requireText('envelope_id', envelopeId);
+    const id = envelopeSegment(envelopeId);
     return this.request(
       'POST',
-      `${PREDEFINED_ROUTES['esign.envelopes']}/${encodeURIComponent(id)}/send?tenant_id=${encodeURIComponent(tenant)}`,
+      `${PREDEFINED_ROUTES['esign.envelopes']}/${id}/send?tenant_id=${encodeURIComponent(tenant)}`,
       { tenant_id: tenant, actor_id: actorId },
     );
   }
 
   async signEnvelope(envelopeId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const id = requireText('envelope_id', envelopeId);
+    const id = envelopeSegment(envelopeId);
     const input = requireObject('sign payload', payload);
     const normalized: Record<string, unknown> = { ...input };
     normalized.signer_id = requireText('signer_id', input.signer_id);
-    return this.request('POST', `${PREDEFINED_ROUTES['esign.envelopes']}/${encodeURIComponent(id)}/sign`, normalized);
+    return this.request('POST', `${PREDEFINED_ROUTES['esign.envelopes']}/${id}/sign`, normalized);
   }
 
   async verifySeal(tenantId: string, envelopeId: string): Promise<Record<string, unknown>> {
     const tenant = requireText('tenant_id', tenantId);
-    const id = requireText('envelope_id', envelopeId);
+    const id = envelopeSegment(envelopeId);
     return this.request(
       'GET',
-      `${PREDEFINED_ROUTES['esign.envelopes']}/${encodeURIComponent(id)}/verify?tenant_id=${encodeURIComponent(tenant)}`,
+      `${PREDEFINED_ROUTES['esign.envelopes']}/${id}/verify?tenant_id=${encodeURIComponent(tenant)}`,
     );
   }
 
@@ -341,22 +363,32 @@ export class KenyaComplianceVaultClient {
   private async request<T = Record<string, unknown>>(method: string, path: string, body?: unknown): Promise<T> {
     const init: RequestInit = {
       method,
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: this.headers,
+      redirect: 'error',
     };
     if (body !== undefined) {
-      init.body = JSON.stringify(body);
+      const json = JSON.stringify(body);
+      if (typeof json !== 'string') {
+        throw new SDKValidationError('request body must be JSON serializable');
+      }
+      if (json.length > MAX_REQUEST_BODY_BYTES ||
+          (json.length > MAX_REQUEST_BODY_BYTES / 3 && new TextEncoder().encode(json).length > MAX_REQUEST_BODY_BYTES)) {
+        throw new SDKValidationError('JSON exceeds the 32 MiB HTTP request limit');
+      }
+      init.body = json;
     }
     if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-      init.signal = AbortSignal.timeout(15_000);
+      init.signal = AbortSignal.timeout(this.timeoutMs);
     }
     let res: Response;
+    const endpoint = path.split('?', 1)[0];
     try {
       res = await fetch(`${this.baseUrl}${path}`, init);
     } catch (err) {
-      throw new Error(`${method} ${path} failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`${method} ${endpoint} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     if (!res.ok) {
-      throw new Error(`${method} ${path} failed (${res.status}): ${await res.text()}`);
+      throw new Error(`${method} ${endpoint} failed (${res.status}): ${await res.text()}`);
     }
     return (await res.json()) as T;
   }

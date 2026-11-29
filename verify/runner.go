@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"time"
 
@@ -32,14 +33,14 @@ type CheckResult struct {
 
 // VerificationReport summarizes all compliance verification checks.
 type VerificationReport struct {
-	TenantID   string        `json:"tenant_id"`
-	Passed     bool          `json:"passed"`
-	Total      int           `json:"total"`
-	PassedCnt  int           `json:"passed_count"`
-	FailedCnt  int           `json:"failed_count"`
-	StoreInfo  string        `json:"store_info"`
-	Tables     []string      `json:"tables,omitempty"`
-	Checks     []CheckResult `json:"checks"`
+	TenantID  string        `json:"tenant_id"`
+	Passed    bool          `json:"passed"`
+	Total     int           `json:"total"`
+	PassedCnt int           `json:"passed_count"`
+	FailedCnt int           `json:"failed_count"`
+	StoreInfo string        `json:"store_info"`
+	Tables    []string      `json:"tables,omitempty"`
+	Checks    []CheckResult `json:"checks"`
 }
 
 // FormatText returns a clear human-readable verification report.
@@ -92,7 +93,10 @@ func NewRunner(opts Options) *Runner {
 		opts.TenantID = "verify-tenant"
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		opts.HTTPClient = &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	return &Runner{opts: opts}
 }
@@ -100,7 +104,10 @@ func NewRunner(opts Options) *Runner {
 // RunAll executes a comprehensive suite covering DB tables, ODPC consent/DSAR/breach/transfer,
 // KICA §83B exclusion + §83P e-signature sealing, audit chain verification, and readiness scoring.
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
-	baseURL := strings.TrimRight(r.opts.BaseURL, "/")
+	if strings.TrimSpace(r.opts.TenantID) == "" || len(r.opts.TenantID) > 128 {
+		return nil, fmt.Errorf("tenant_id must contain between 1 and 128 bytes")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(r.opts.BaseURL), "/")
 	if baseURL == "" {
 		if r.opts.Handler == nil {
 			return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
@@ -108,7 +115,14 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		srv := httptest.NewServer(r.opts.Handler)
 		defer srv.Close()
 		baseURL = srv.URL
+	} else {
+		addr, err := url.Parse(baseURL)
+		if err != nil || (addr.Scheme != "http" && addr.Scheme != "https") || addr.Hostname() == "" ||
+			addr.User != nil || strings.ContainsAny(baseURL, "?#") {
+			return nil, fmt.Errorf("verification base URL must be an absolute HTTP(S) URL without credentials, query, or fragment")
+		}
 	}
+	tenantQuery := "?tenant_id=" + url.QueryEscape(r.opts.TenantID)
 
 	rep := &VerificationReport{
 		TenantID: r.opts.TenantID,
@@ -211,25 +225,33 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		var envObj map[string]any
 		_ = json.Unmarshal(body, &envObj)
 		envID, _ = envObj["id"].(string)
-		code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathEnvelopes+"/"+envID+"/send?tenant_id="+r.opts.TenantID, map[string]any{"actor_id": "verifier"})
+		if envID == "" || envID == "." || envID == ".." {
+			err = fmt.Errorf("create envelope response has no valid id")
+		} else {
+			code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathEnvelopes+"/"+url.PathEscape(envID)+"/send"+tenantQuery, map[string]any{"actor_id": "verifier"})
+		}
 		if err == nil && code == 200 {
 			var sendObj map[string]any
 			_ = json.Unmarshal(body, &sendObj)
 			if toks, ok := sendObj["signer_tokens"].(map[string]any); ok {
 				tok, _ = toks["s1"].(string)
 			}
+			if tok == "" {
+				err = fmt.Errorf("send response is missing the signing token")
+			}
 		} else if err == nil {
-			err = fmt.Errorf("send returned HTTP %d: %s", code, string(body))
+			err = fmt.Errorf("send returned HTTP %d", code)
 		}
 	} else if err == nil {
 		err = fmt.Errorf("create envelope returned HTTP %d: %s", code, string(body))
 	}
-	if err == nil && envID != "" && tok != "" {
-		code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathEnvelopes+"/"+envID+"/sign", map[string]any{
+	if err == nil {
+		envURL := baseURL + routes.PathEnvelopes + "/" + url.PathEscape(envID)
+		code, body, err = r.call(ctx, http.MethodPost, envURL+"/sign", map[string]any{
 			"tenant_id": r.opts.TenantID, "signer_id": "s1", "token": tok, "signature_text": "Jane Wanjiku",
 		})
 		if err == nil && code == 200 {
-			code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathEnvelopes+"/"+envID+"/verify?tenant_id="+r.opts.TenantID, nil)
+			code, body, err = r.call(ctx, http.MethodGet, envURL+"/verify"+tenantQuery, nil)
 			if err == nil && (code != 200 || !jsonBoolField(body, "valid")) {
 				err = fmt.Errorf("seal verification failed: %d %s", code, string(body))
 			}
@@ -239,25 +261,25 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	}
 	record("KICA §83P e-signature sign + Ed25519 seal verification", err, envID)
 
-	// 5. Cross-border transfer evaluation (blocked without DPIA, allowed with consent)
+	// 5. Cross-border transfer evaluation.
 	code, _, err = r.call(ctx, http.MethodPost, baseURL+routes.PathTransfersEvaluate, map[string]any{
 		"tenant_id": r.opts.TenantID, "destination_country": "US", "recipient_name": "US Vendor",
 		"sensitive_data": true, "mechanism": "standard_contractual_clauses",
 	})
 	if err == nil && code != 422 {
-		err = fmt.Errorf("expected HTTP 422 blocking sensitive cross-border transfer without DPIA, got %d", code)
+		err = fmt.Errorf("expected HTTP 422 blocking sensitive transfer without safeguards and consent, got %d", code)
 	}
-	record("DPA §§48–49 cross-border transfer guard", err, "blocked US sensitive transfer without DPIA")
+	record("DPA §§48–49 cross-border transfer guard", err, "blocked sensitive transfer without safeguards and consent")
 
 	// 6. Audit chain integrity verification
-	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathAuditVerify+"?tenant_id="+r.opts.TenantID, nil)
+	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathAuditVerify+tenantQuery, nil)
 	if err == nil && (code != 200 || !jsonBoolField(body, "valid")) {
 		err = fmt.Errorf("audit chain verify failed: %d %s", code, string(body))
 	}
 	record("Hash-chained audit log integrity", err, "SHA-256 chain valid")
 
 	// 7. ODPC Readiness Check
-	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathComplianceReadiness+"?tenant_id="+r.opts.TenantID, nil)
+	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathComplianceReadiness+tenantQuery, nil)
 	if err == nil && (code != 200 || !jsonBoolField(body, "compliant")) {
 		err = fmt.Errorf("readiness check failed: %d %s", code, string(body))
 	}
@@ -294,7 +316,11 @@ func (r *Runner) call(ctx context.Context, method, url string, payload any) (int
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	const maxResponse = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err == nil && len(raw) > maxResponse {
+		err = fmt.Errorf("verification response exceeds %d bytes", maxResponse)
+	}
 	return resp.StatusCode, raw, err
 }
 

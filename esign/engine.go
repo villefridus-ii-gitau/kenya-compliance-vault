@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -36,8 +37,10 @@ var (
 	ErrSignerVerificationUnavailable = errors.New("signer verification is not configured")
 )
 
-// ExcludedDocumentTypes lists categories barred from e-signature by KICA Section 83B.
-var ExcludedDocumentTypes = map[string]bool{
+// ExcludedDocumentTypes is a snapshot of the built-in KICA Section 83B categories.
+var ExcludedDocumentTypes = maps.Clone(excludedDocumentTypes)
+
+var excludedDocumentTypes = map[string]bool{
 	"will_codicil":          true,
 	"will":                  true,
 	"codicil":               true,
@@ -137,6 +140,8 @@ type SendResult struct {
 	SignerTokens map[string]string `json:"signer_tokens"`
 }
 
+const defaultSigningExpiryDays = 7
+
 // SignRequest captures a signer's execution payload.
 type SignRequest struct {
 	TenantID         string         `json:"tenant_id"`
@@ -161,12 +166,12 @@ type SignerVerifier func(ctx context.Context, challenge SignerChallenge, proof s
 
 // Engine manages native self-hosted signing workflows and KICA §83P cryptographic sealing.
 type Engine struct {
-	store   store.Store
-	blobs   storage.BlobStore
-	audit   *audit.Logger
-	keyID   string
-	pubKey  ed25519.PublicKey
-	privKey ed25519.PrivateKey
+	store        store.Store
+	blobs        storage.BlobStore
+	audit        *audit.Logger
+	keyID        string
+	pubKey       ed25519.PublicKey
+	privKey      ed25519.PrivateKey
 	verifySigner SignerVerifier
 }
 
@@ -210,12 +215,12 @@ func NewEngineWithVerifier(st store.Store, blobs storage.BlobStore, aud *audit.L
 		keyID = "kcv-ed25519-1"
 	}
 	return &Engine{
-		store:   st,
-		blobs:   blobs,
-		audit:   aud,
-		keyID:   keyID,
-		pubKey:  bytes.Clone(pub),
-		privKey: priv,
+		store:        st,
+		blobs:        blobs,
+		audit:        aud,
+		keyID:        keyID,
+		pubKey:       bytes.Clone(pub),
+		privKey:      priv,
 		verifySigner: verify,
 	}, nil
 }
@@ -229,7 +234,7 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	if excludedAlias, ok := excludedDocumentAliases[docType]; ok {
 		docType = excludedAlias
 	}
-	if ExcludedDocumentTypes[docType] {
+	if excludedDocumentTypes[docType] {
 		return nil, fmt.Errorf("%w: %q", ErrKICAExcludedDocument, req.DocumentType)
 	}
 	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.DocumentID) == "" {
@@ -318,6 +323,9 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 			return nil, fmt.Errorf("duplicate field id %q", f.ID)
 		}
 		fieldIDs[f.ID] = true
+		if f.Type == store.FieldSignature || f.Type == store.FieldInitials {
+			f.Value = nil
+		}
 		fields[i] = f
 	}
 
@@ -373,7 +381,7 @@ func looksLikeEmail(s string) bool {
 
 // SendEnvelope issues unique cryptographic signing tokens and activates initial signers.
 func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID string) (*SendResult, error) {
-	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -406,6 +414,10 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 		}
 	}
 	env.Status = store.EnvelopeSent
+	if env.ExpiresAt == nil {
+		expires := time.Now().UTC().AddDate(0, 0, defaultSigningExpiryDays)
+		env.ExpiresAt = &expires
+	}
 
 	if err := store.UpdateEnvelope(ctx, e.store, env); err != nil {
 		return nil, err
@@ -422,7 +434,7 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 // Sign executes a signer's signature, checks sequential ordering and sole-control
 // verification, populates assigned fields, and seals the envelope once all signers complete.
 func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, error) {
-	env, err := e.store.GetEnvelope(ctx, req.TenantID, req.EnvelopeID)
+	env, err := e.Get(ctx, req.TenantID, req.EnvelopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -441,6 +453,9 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 			f.Value = v
 		} else if f.Type == store.FieldSignature && req.SignatureText != "" {
 			f.Value = req.SignatureText
+		} else if f.Type == store.FieldSignature || f.Type == store.FieldInitials {
+			// Legacy drafts could carry values supplied by the sender.
+			f.Value = nil
 		} else if f.Type == store.FieldDate && f.Value == nil {
 			f.Value = time.Now().UTC().Format("2006-01-02")
 		}
@@ -562,7 +577,7 @@ func activateNextSigners(signers []store.Signer) {
 
 // Decline marks the envelope declined by signerID with a recorded reason.
 func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, token, reason string) (*store.Envelope, error) {
-	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -593,7 +608,14 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 
 // Get returns an Envelope by tenant and ID.
 func (e *Engine) Get(ctx context.Context, tenantID, envelopeID string) (*store.Envelope, error) {
-	return e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	if err != nil {
+		return nil, err
+	}
+	if env.TenantID != tenantID {
+		return nil, store.ErrNotFound
+	}
+	return env, nil
 }
 
 // List returns Envelopes matching f.

@@ -32,21 +32,27 @@ func main() {
 		fmt.Printf("1. Minor consent blocked without guardian: %v\n", err)
 	}
 
-	con, _ := v.Consent.Grant(ctx, odpc.GrantConsentRequest{
+	con, err := v.Consent.Grant(ctx, odpc.GrantConsentRequest{
 		TenantID: "gck", SubjectID: "P10023", Purpose: "telehealth_backup", PolicyVersion: "v1",
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// 2. Cross-border transfer guard (§§48-49)
 	if _, err := v.Transfer.EvaluateAndRecord(ctx, odpc.EvaluateTransferRequest{
 		TenantID: "gck", DestinationCountry: "US", RecipientName: "External AI",
 		SensitiveData: true, Mechanism: store.MechanismSCC,
 	}); errors.Is(err, sdk.ErrCrossBorderTransferBlocked) {
-		fmt.Printf("2. Cross-border sensitive transfer blocked without DPIA: %v\n", err)
+		fmt.Printf("2. Cross-border sensitive transfer blocked without consent and safeguards: %v\n", err)
 	}
-	_, _ = v.Transfer.EvaluateAndRecord(ctx, odpc.EvaluateTransferRequest{
+	if _, err := v.Transfer.EvaluateAndRecord(ctx, odpc.EvaluateTransferRequest{
 		TenantID: "gck", DestinationCountry: "DE", RecipientName: "EU Backup",
 		SensitiveData: true, Mechanism: store.MechanismExplicitConsent, ConsentID: con.ID,
-	})
+		SubjectID: con.SubjectID, SafeguardsReference: "confirmed-safeguards-001",
+	}); err != nil {
+		log.Fatal(err)
+	}
 
 	// 3. Breach §43 48h/72h tracking & ODPC notice
 	br, _ := v.Breach.Report(ctx, odpc.ReportBreachRequest{

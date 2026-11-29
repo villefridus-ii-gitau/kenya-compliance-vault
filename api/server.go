@@ -3,10 +3,12 @@
 package api
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net"
@@ -29,8 +31,8 @@ import (
 // MountOptions configures mounting the Kenya Compliance Vault API onto a host *http.ServeMux.
 type MountOptions struct {
 	Prefix string // Optional URL prefix such as "/api/compliance"
-	// RequireIdentity requires the host middleware to call WithIdentity before
-	// accessing tenant data or mutating tenant records.
+	// RequireIdentity requires a valid WithIdentity context for protected requests.
+	// Health, the route catalog, the UI and HMAC webhooks remain accessible.
 	RequireIdentity bool
 }
 
@@ -85,16 +87,18 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any, optional bool) 
 
 // Server exposes all Kenya Compliance Vault endpoints over HTTP.
 type Server struct {
-	Vault *vault.ComplianceVault
-	mux   *http.ServeMux
+	Vault           *vault.ComplianceVault
+	mux             *http.ServeMux
 	requireIdentity bool
+	uiHTML          string
 }
 
 // NewServer constructs an HTTP Server bound to v.
 func NewServer(v *vault.ComplianceVault) *Server {
 	s := &Server{
-		Vault: v,
-		mux:   http.NewServeMux(),
+		Vault:  v,
+		mux:    http.NewServeMux(),
+		uiHTML: ui.IndexHTML,
 	}
 	s.registerRoutes()
 	return s
@@ -111,12 +115,25 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 	srv := NewServer(v)
 	srv.requireIdentity = opts.RequireIdentity
 	prefix := routes.NormalizePrefix(opts.Prefix)
-	if prefix == "" {
-		mux.Handle("/", srv)
-	} else {
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, srv))
+	var handler http.Handler = srv
+	if prefix != "" {
+		handler = http.StripPrefix(prefix, srv)
+		srv.uiHTML = strings.Replace(ui.IndexHTML, `data-api-prefix=""`, `data-api-prefix="`+html.EscapeString(prefix)+`"`, 1)
+	}
+	if err := registerMount(mux, prefix+"/", handler); err != nil {
+		return nil, err
 	}
 	return srv, nil
+}
+
+func registerMount(mux *http.ServeMux, pattern string, handler http.Handler) (err error) {
+	defer func() {
+		if conflict := recover(); conflict != nil {
+			err = fmt.Errorf("registering vault mount %q: %v", pattern, conflict)
+		}
+	}()
+	mux.Handle(pattern, handler)
+	return nil
 }
 
 // ServeHTTP dispatches HTTP requests to the registered compliance endpoints.
@@ -128,6 +145,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s == nil || s.Vault == nil || s.mux == nil {
 		writeError(w, http.StatusServiceUnavailable, "compliance vault server is not configured")
 		return
+	}
+	if s.requireIdentity {
+		switch r.URL.EscapedPath() {
+		case "/", routes.PathHealth, routes.PathRoutes, routes.PathUI, routes.PathSignuDocWebhook:
+		default:
+			trusted, _ := r.Context().Value(identityKey{}).(identity)
+			if !trusted.valid() {
+				writeError(w, http.StatusUnauthorized, "authenticated tenant and actor are required")
+				return
+			}
+		}
 	}
 	if r.ContentLength > MaxRequestBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -339,10 +367,7 @@ func (s *Server) handleDocumentItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, status, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"document":    doc,
-			"data_base64": data,
-		})
+		writeDocument(w, r, doc, data)
 		return
 	}
 
@@ -393,6 +418,39 @@ func (s *Server) handleDocumentItem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeError(w, http.StatusNotFound, "unknown document operation")
+}
+
+// Stream the base64 response so large downloads do not allocate a second
+// document-sized buffer just to serialize JSON.
+func writeDocument(w http.ResponseWriter, r *http.Request, doc *store.Document, data []byte) {
+	metadata, err := json.Marshal(doc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	const prefix = `{"document":`
+	const dataKey = `,"data_base64":"`
+	const suffix = "\"}\n"
+	size := len(prefix) + len(metadata) + len(dataKey) + base64.StdEncoding.EncodedLen(len(data)) + len(suffix)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(size))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	buf := bufio.NewWriterSize(w, min(size, 32<<10))
+	_, _ = buf.WriteString(prefix)
+	_, _ = buf.Write(metadata)
+	_, _ = buf.WriteString(dataKey)
+	encoder := base64.NewEncoder(base64.StdEncoding, buf)
+	if _, err := encoder.Write(data); err != nil {
+		return
+	}
+	if err := encoder.Close(); err != nil {
+		return
+	}
+	_, _ = buf.WriteString(suffix)
+	_ = buf.Flush()
 }
 
 func (s *Server) handleEnvelopes(w http.ResponseWriter, r *http.Request) {
@@ -592,11 +650,7 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	sig := r.Header.Get("X-SignuDoc-Signature")
-	if sig == "" {
-		sig = r.Header.Get("X-Webhook-Signature")
-	}
-	env, err := s.Vault.SignuDoc.VerifyAndIngestWebhook(r.Context(), sig, body)
+	env, err := s.Vault.SignuDoc.VerifyAndIngestWebhookDelivery(r.Context(), r.Header, body)
 	if err != nil {
 		status := http.StatusUnprocessableEntity
 		switch {
@@ -610,7 +664,11 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, publicEnvelope(env))
+	if env == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": env.ID, "status": env.Status})
 }
 
 func (s *Server) handleConsents(w http.ResponseWriter, r *http.Request) {
@@ -657,7 +715,12 @@ func (s *Server) handleConsentCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	ok, rec, err := s.Vault.Consent.HasValidConsent(r.Context(), tenantID, q.Get("subject_id"), q.Get("purpose"))
+	subjectID, purpose := q.Get("subject_id"), q.Get("purpose")
+	if strings.TrimSpace(subjectID) == "" || strings.TrimSpace(purpose) == "" {
+		writeError(w, http.StatusBadRequest, "subject_id and purpose are required")
+		return
+	}
+	ok, rec, err := s.Vault.Consent.HasValidConsent(r.Context(), tenantID, subjectID, purpose)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -734,8 +797,12 @@ func (s *Server) handleDSARPortability(w http.ResponseWriter, r *http.Request) {
 	if !s.scope(w, r, &tenantID, nil) {
 		return
 	}
-	q := r.URL.Query()
-	pkg, err := s.Vault.DSAR.BuildPortabilityExport(r.Context(), tenantID, q.Get("subject_id"))
+	subjectID := r.URL.Query().Get("subject_id")
+	if strings.TrimSpace(subjectID) == "" {
+		writeError(w, http.StatusBadRequest, "subject_id is required")
+		return
+	}
+	pkg, err := s.Vault.DSAR.BuildPortabilityExport(r.Context(), tenantID, subjectID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1072,6 +1139,9 @@ func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(w, r, &body) {
 		return
 	}
+	if _, bound := r.Context().Value(identityKey{}).(identity); bound && !s.scope(w, r, &body.TenantID, nil) {
+		return
+	}
 	scratch, err := vault.NewContext(r.Context(), vault.Config{})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1095,10 +1165,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if !readOnly(w, r) {
 		return
 	}
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, ui.IndexHTML)
+	_, _ = io.WriteString(w, s.uiHTML)
 }
 
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {

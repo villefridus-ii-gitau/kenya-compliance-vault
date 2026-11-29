@@ -19,6 +19,11 @@ class _RecordingHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else None
         _RecordingHandler.requests.append((self.command, self.path, body))
+        if self.path == "/prefix/health":
+            self.send_response(307 if self.headers.get("Authorization") == "Bearer sdk-test-credential" else 401)
+            self.send_header("Location", "/other")
+            self.end_headers()
+            return
         code = 422 if self.path == "/fail" else 200
         raw = json.dumps({"error": "blocked"} if code != 200 else {"id": "ok", "valid": True}).encode()
         self.send_response(code)
@@ -49,7 +54,8 @@ class TestPythonSDKMisuse(unittest.TestCase):
         cls.server.server_close()
 
     def test_base_url_and_enum_helpers(self):
-        for bad in ("", "   ", "localhost:8090", "ftp://example.com", "http://"):
+        for bad in ("", "   ", "localhost:8090", "ftp://example.com", "http://",
+                    "https://user:secret@example.com", "https://example.com/?key=secret"):
             with self.assertRaises(ValueError):
                 ComplianceVaultClient(bad)
         self.assertEqual(canonicalize_value("  Will-Codicil "), "will_codicil")
@@ -141,7 +147,18 @@ class TestPythonSDKMisuse(unittest.TestCase):
         self.assertIn("[REDACTED_PHONE]", redacted["note"])
         cyclic = {"phone": "0712345678"}
         cyclic["self"] = cyclic
-        self.assertEqual(redact_kenya_pii(cyclic)["phone"], "[REDACTED]")
+        result = redact_kenya_pii(cyclic)
+        self.assertEqual(result["phone"], "[REDACTED]")
+        self.assertIsNone(result["self"])
+
+    def test_authenticated_mounted_requests_stop_at_redirects(self):
+        c = ComplianceVaultClient(self.base_url + "/prefix/", headers={"Authorization": "Bearer sdk-test-credential"})
+        before = len(_RecordingHandler.requests)
+        with self.assertRaisesRegex(RuntimeError, r"GET /health failed \(307\)"):
+            c.health()
+        self.assertEqual(_RecordingHandler.requests[before:], [("GET", "/prefix/health", None)])
+        with self.assertRaises(ValueError):
+            c.send_envelope("gck", "..")
 
 
 if __name__ == "__main__":

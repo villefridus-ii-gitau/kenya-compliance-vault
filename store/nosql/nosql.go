@@ -246,7 +246,7 @@ func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Do
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && doc.TenantID != tenantID {
+	if doc.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return doc, nil
@@ -258,7 +258,7 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Doc
 	}
 	var out []*store.Document
 	for _, d := range all {
-		if f.TenantID != "" && d.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && d.TenantID != f.TenantID {
 			continue
 		}
 		if f.Category != "" && d.Category != f.Category {
@@ -317,22 +317,32 @@ func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.En
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && env.TenantID != tenantID {
+	if env.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return env, nil
 }
 func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*store.Envelope, error) {
+	if externalID == "" {
+		return nil, store.ErrNotFound
+	}
 	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
 	if err != nil {
 		return nil, err
 	}
+	var result *store.Envelope
 	for _, e := range all {
-		if e.ExternalID != "" && e.ExternalID == externalID {
-			return e, nil
+		if e.ExternalID == externalID {
+			if result != nil {
+				return nil, store.ErrConflict
+			}
+			result = e
 		}
 	}
-	return nil, store.ErrNotFound
+	if result == nil {
+		return nil, store.ErrNotFound
+	}
+	return result, nil
 }
 func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
 	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
@@ -341,7 +351,7 @@ func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Env
 	}
 	var out []*store.Envelope
 	for _, e := range all {
-		if f.TenantID != "" && e.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && e.TenantID != f.TenantID {
 			continue
 		}
 		if f.Status != "" && string(e.Status) != f.Status {
@@ -360,7 +370,7 @@ func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.Con
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && rec.TenantID != tenantID {
+	if rec.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return rec, nil
@@ -372,7 +382,7 @@ func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.Cons
 	}
 	var out []*store.ConsentRecord
 	for _, c := range all {
-		if f.TenantID != "" && c.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && c.TenantID != f.TenantID {
 			continue
 		}
 		if f.SubjectID != "" && c.SubjectID != f.SubjectID {
@@ -397,7 +407,7 @@ func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRe
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && req.TenantID != tenantID {
+	if req.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return req, nil
@@ -409,7 +419,7 @@ func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARReq
 	}
 	var out []*store.DSARRequest
 	for _, d := range all {
-		if f.TenantID != "" && d.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && d.TenantID != f.TenantID {
 			continue
 		}
 		if f.SubjectID != "" && d.SubjectID != f.SubjectID {
@@ -431,7 +441,7 @@ func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.Brea
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && inc.TenantID != tenantID {
+	if inc.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return inc, nil
@@ -443,7 +453,7 @@ func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.Brea
 	}
 	var out []*store.BreachIncident
 	for _, b := range all {
-		if f.TenantID != "" && b.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && b.TenantID != f.TenantID {
 			continue
 		}
 		if f.Status != "" && b.Status != f.Status {
@@ -464,7 +474,7 @@ func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.Cro
 	}
 	var out []*store.CrossBorderTransfer
 	for _, t := range all {
-		if f.TenantID != "" && t.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && t.TenantID != f.TenantID {
 			continue
 		}
 		out = append(out, t)
@@ -480,7 +490,7 @@ func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*s
 	if err != nil {
 		return nil, err
 	}
-	if tenantID != "" && pol.TenantID != tenantID {
+	if pol.TenantID != tenantID {
 		return nil, store.ErrNotFound
 	}
 	return pol, nil
@@ -492,7 +502,7 @@ func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*s
 	}
 	var out []*store.RetentionPolicy
 	for _, p := range all {
-		if f.TenantID != "" && p.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && p.TenantID != f.TenantID {
 			continue
 		}
 		if f.Category != "" && p.Category != f.Category {
@@ -513,7 +523,7 @@ func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.Comp
 	}
 	var out []*store.ComplianceLicense
 	for _, l := range all {
-		if f.TenantID != "" && l.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && l.TenantID != f.TenantID {
 			continue
 		}
 		if f.EntityID != "" && l.EntityID != f.EntityID {
@@ -542,7 +552,7 @@ func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.Aud
 	if mem, ok := s.colStore.(*MemoryCollectionStore); ok {
 		return mem.latestAudit(ctx, tenantID)
 	}
-	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID})
+	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +570,7 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 	}
 	var out []*store.AuditEntry
 	for _, a := range all {
-		if f.TenantID != "" && a.TenantID != f.TenantID {
+		if (f.ExactTenant || f.TenantID != "") && a.TenantID != f.TenantID {
 			continue
 		}
 		out = append(out, a)

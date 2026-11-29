@@ -20,7 +20,7 @@ type SealVerification struct {
 	DocumentMatch   bool   `json:"document_match"`
 	TranscriptMatch bool   `json:"transcript_match"`
 	SignatureValid  bool   `json:"signature_valid"`
-	KICACompliant   bool   `json:"kica_compliant"`
+	KICACompliant   bool   `json:"kica_compliant"` // Retained for compatibility. Verification evaluates cryptographic integrity.
 	Reason          string `json:"reason,omitempty"`
 }
 
@@ -29,12 +29,15 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 	if err != nil {
 		return nil, err
 	}
+	if doc.TenantID != env.TenantID || doc.DisposedAt != nil || doc.DisposalPending {
+		return nil, storage.ErrBlobTampered
+	}
 	docBytes, err := e.blobs.Get(ctx, doc.BlobKey)
 	if err != nil {
 		return nil, err
 	}
 	docSHA := crypto.SHA256Hex(docBytes)
-	if doc.TenantID != env.TenantID || docSHA != doc.SHA256 || docSHA != env.DocumentSHA256 || doc.DisposedAt != nil || doc.DisposalPending {
+	if docSHA != doc.SHA256 || docSHA != env.DocumentSHA256 {
 		return nil, storage.ErrBlobTampered
 	}
 	transcriptSHA, err := computeTranscriptHash(env, 2)
@@ -49,8 +52,7 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 		DocumentSHA256: docSHA,
 		TranscriptSHA:  transcriptSHA,
 		SealedAt:       time.Now().UTC(),
-		KICACompliant:  true,
-		StandardRef:    "Kenya Information and Communications Act (KICA) §83P",
+		StandardRef:    "Kenya Information and Communications Act (KICA) §§83O–83P",
 	}
 	payload, err := sealPayload(seal)
 	if err != nil {
@@ -63,7 +65,7 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 // VerifySeal re-reads the encrypted document blob, recomputes the signing transcript
 // hash, and verifies the Ed25519 signature to detect any post-signing tampering.
 func (e *Engine) VerifySeal(ctx context.Context, tenantID, envelopeID string) (*SealVerification, error) {
-	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
 	}
@@ -82,13 +84,17 @@ func (e *Engine) verifySeal(ctx context.Context, env *store.Envelope) *SealVerif
 		res.Reason = "document lookup failed"
 		return res
 	}
+	if doc.TenantID != env.TenantID || doc.DisposedAt != nil || doc.DisposalPending {
+		res.Reason = "document is unavailable for seal verification"
+		return res
+	}
 	docBytes, err := e.blobs.Get(ctx, doc.BlobKey)
 	if err != nil {
 		res.Reason = "document blob integrity check failed"
 		return res
 	}
 	actualDocSHA := crypto.SHA256Hex(docBytes)
-	res.DocumentMatch = doc.TenantID == env.TenantID && actualDocSHA == doc.SHA256 &&
+	res.DocumentMatch = actualDocSHA == doc.SHA256 &&
 		actualDocSHA == env.Seal.DocumentSHA256 && actualDocSHA == env.DocumentSHA256
 
 	actualTranscript, hashErr := computeTranscriptHash(env, env.Seal.Version)
@@ -99,7 +105,6 @@ func (e *Engine) verifySeal(ctx context.Context, env *store.Envelope) *SealVerif
 	payload, err := sealPayload(&proof)
 	res.SignatureValid = err == nil && crypto.VerifyEd25519(e.pubKey, payload, env.Seal.SignatureB64)
 	res.Valid = env.Status == store.EnvelopeCompleted && res.DocumentMatch && res.TranscriptMatch && res.SignatureValid
-	res.KICACompliant = res.Valid && env.Seal.KICACompliant
 
 	if !res.Valid {
 		switch {
@@ -118,7 +123,7 @@ func (e *Engine) verifySeal(ctx context.Context, env *store.Envelope) *SealVerif
 
 // GetCertificate returns a KICA §83P completion certificate summarizing the sealed envelope.
 func (e *Engine) GetCertificate(ctx context.Context, tenantID, envelopeID string) (map[string]any, error) {
-	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
+	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
 	}

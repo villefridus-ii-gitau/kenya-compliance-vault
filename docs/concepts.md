@@ -10,9 +10,10 @@ A tenant is an isolated organisation or department. Pass the same `tenant_id`
 on every record belonging to one client (for example `"gck"`). The audit chain,
 consent checks, DSAR deadlines and readiness reports are all scoped to a tenant.
 
-- Leaving `tenant_id` empty is allowed for a single-tenant demo; records are
-  stored with an empty tenant and are not filtered by tenant on reads.
-- Production systems should always set a tenant ID.
+- The HTTP API requires a tenant ID from the request or authenticated context.
+- Go item lookups match the exact tenant. An empty ID can address legacy
+  empty-tenant records. A store list with an empty ID spans tenants unless
+  `Filter.ExactTenant` is set.
 
 ### Actor
 The human or system performing an action (`actor_id`, sometimes `created_by`).
@@ -37,22 +38,20 @@ content type, classification, blob key, SHA-256, size, retention dates and legal
 hold state. The file bytes are **not** stored in the metadata record.
 
 ### Blob / blob key
-A blob is the encrypted file bytes. The blob key is a path-like string
-(`tenant/doc_ID_filename`) used to find it in the BlobStore. The library
-sanitises the tenant and file name before building this key, so
-`"../escape"` cannot escape the storage directory.
+A blob is the encrypted file bytes. Vault uploads derive the blob key
+(`documents/doc_<hex>`) from a random document ID. The local BlobStore
+confines access to its configured directory.
 
 ### AES-256-GCM encryption at rest
 A 32-byte key encrypts every blob. A fresh random nonce is prepended to each
-ciphertext, so encrypting the same file twice produces different bytes. If you
-do not supply a key, a random one is generated at startup — that means data
-cannot be decrypted after a restart, so **supply your own persistent 32-byte
-key in production**.
+ciphertext, so encrypting the same file twice produces different bytes.
+The vault requires a stable key for local filesystem storage and can generate
+one for in-memory storage.
 
-### SHA-256 sidecar
-Next to each blob the library stores the SHA-256 of the *plaintext*. On read it
-decrypts the blob, recomputes the hash and compares them in constant time. A
-failed comparison returns `storage.ErrBlobTampered`.
+### SHA-256 digest
+Each blob stores the SHA-256 of the plaintext. Reads decrypt the blob and
+compare its digest. Vault downloads also compare the digest and byte length
+against the SQL or NoSQL metadata. A mismatch returns `storage.ErrBlobTampered`.
 
 ### Classification
 A DPA sensitivity label: `public`, `internal`, `personal` (default), or
@@ -85,10 +84,11 @@ only its SHA-256 hash. The plaintext token is returned **once** in
 it can sign as that person. Treat it like a one-time password.
 
 ### Verification method
-How sole control is evidenced:
-- `link` (default): possession of the signing token.
-- `otp`, `pin`, `biometric`: possession **plus** `verification_code` supplied at
-  signing time. A missing code is rejected.
+The verification method describes the evidence checked before signing.
+
+- `link` checks possession of the signing token. This is the default.
+- `otp`, `pin`, and `biometric` check the token and validate the proof supplied
+  as `verification_code` using the application's `Config.VerifySigner`.
 
 Aliases such as `sms`, `one_time_password`, `password` and `email_link` are
 accepted and normalized.
@@ -107,12 +107,12 @@ filled via `field_values` (or a signature/date default) before signing.
 ### Seal and transcript hash
 When all signers finish, the library computes:
 - `DocumentSHA256`: hash of the decrypted document bytes.
-- `TranscriptSHA`: hash of the envelope ID, document hash and a sorted list of
-  signer ID, email, role, order, status, signed-at time and signature hash.
+- `TranscriptSHA` hashes the completed envelope with the seal and persistence
+  revision excluded.
 
-It signs `DocumentSHA256|TranscriptSHA` with Ed25519. `VerifySeal` re-reads the
-blob, recomputes both hashes and verifies the signature. This detects a changed
-document or a tampered signer record after signing.
+The version 2 Ed25519 seal covers both digests and the seal metadata.
+`VerifySeal` re-reads the blob, recomputes the hashes and verifies the signature
+with the configured public key.
 
 ### KICA §83B exclusions
 Wills/codicils, negotiable instruments (cheques, promissory notes, bills of
@@ -133,10 +133,10 @@ basis and proof metadata. It can be granted, withdrawn or expire. Minor consent
 requires `guardian_id`, `guardian_name` and `guardian_relation`.
 
 ### DSAR
-Data Subject Access Request. Rights are `access`, `rectification`, `erasure`,
-`objection`, `restriction` and `portability`. Access/objection have a 7-day SLA;
-the others 14 days. `BuildPortabilityExport` produces a machine-readable JSON
-package.
+Data subject request. Rights include access (7 days), portability (30 days),
+and objection, rectification, erasure and restriction (14 days).
+`BuildPortabilityExport` produces JSON for a named subject.
+[DSAR workflow](odpc-kenya-dpa.md#2-dsar-rights)
 
 ### Breach
 A personal-data breach report with discovery time and derived deadlines:
@@ -146,8 +146,8 @@ notification. Risk level drives the high-risk subject-notification flag.
 ### Transfer
 A cross-border transfer evaluation. Destinations outside Kenya need a lawful
 mechanism (adequacy, SCC, BCR, explicit consent, contract necessity, public
-interest or legal claims). Sensitive data without an adequacy decision needs a
-DPIA ID.
+interest or legal claims). Sensitive transfers require both active consent for
+the subject and a reference to confirmed safeguards.
 
 ### Retention policy / licence
 A retention policy says how long a category of data is kept and what happens at
@@ -164,8 +164,8 @@ DSARs, breach SLAs, licence expiry, disposal due dates and blocked transfers.
 Every recorded action becomes an entry containing a sequence number, tenant,
 timestamp, actor, action, resource, outcome and **redacted** details. Each
 entry stores the previous entry's hash and `GENESIS` for the first one.
-`VerifyChain` recomputes every hash, detects deletion/reordering/tampering and
-reports the first broken sequence.
+`VerifyChain` recomputes the retained chain and reports the first mismatch.
+A trusted external checkpoint lets the operator check for truncation.
 
 ### Redaction
 `RedactString`/`RedactMap`/`RedactJSON` mask Kenyan phone numbers, emails, KRA

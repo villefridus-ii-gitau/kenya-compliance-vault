@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mwangigitau/kenya-compliance-vault/audit"
 	"github.com/mwangigitau/kenya-compliance-vault/store"
@@ -84,7 +85,6 @@ func TestBreachAndTransferEnumsAreNormalized(t *testing.T) {
 
 	tr, err := transfer.EvaluateAndRecord(ctx, EvaluateTransferRequest{
 		TenantID: "gck", DestinationCountry: "us", RecipientName: "vendor", Mechanism: "scc",
-		SensitiveData: true, DPIAID: "dpia-1", ConsentID: con.ID,
 	})
 	if err != nil || tr.Mechanism != store.MechanismSCC {
 		t.Fatalf("scc alias not normalized: %+v %v", tr, err)
@@ -97,6 +97,65 @@ func TestBreachAndTransferEnumsAreNormalized(t *testing.T) {
 	}
 	if !strings.Contains(blocked.RejectionReason, "telepathy") {
 		t.Fatalf("rejection reason should name the bad mechanism: %q", blocked.RejectionReason)
+	}
+}
+
+func TestTransferConsentMustBeCurrentAndSpecificToSubject(t *testing.T) {
+	consent, dsar, _, transfers, _, st := misuseServices()
+	ctx := context.Background()
+	grant := GrantConsentRequest{TenantID: "tenant", SubjectID: "subject", Purpose: "transfer", PolicyVersion: "v1"}
+	child := grant
+	child.SubjectType = "minor"
+	if _, err := consent.Grant(ctx, child); !errors.Is(err, ErrGuardianConsentRequired) {
+		t.Fatalf("guardian proof missing: %v", err)
+	}
+	rec, err := consent.Grant(ctx, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := consent.HasValidConsent(ctx, "", grant.SubjectID, grant.Purpose); ok || err != nil {
+		t.Fatalf("consent matched another tenant: active=%v err=%v", ok, err)
+	}
+	if _, err := dsar.BuildPortabilityExport(ctx, grant.TenantID, " "); err == nil {
+		t.Fatal("portability export must require a subject")
+	}
+	req := EvaluateTransferRequest{
+		TenantID: grant.TenantID, SubjectID: "another-subject", DestinationCountry: "US",
+		Mechanism: store.MechanismSCC, SensitiveData: true, ConsentID: rec.ID, SafeguardsReference: "confirmed-1",
+	}
+	if result, err := transfers.EvaluateAndRecord(ctx, req); !errors.Is(err, ErrCrossBorderTransferBlocked) || result.Approved {
+		t.Fatalf("transfer accepted consent for another subject: %+v, %v", result, err)
+	}
+	req.SubjectID = grant.SubjectID
+	expired := time.Now().Add(-time.Hour)
+	rec.ExpiresAt = &expired
+	if err := st.SaveConsent(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := transfers.EvaluateAndRecord(ctx, req); !errors.Is(err, ErrCrossBorderTransferBlocked) || result.Approved {
+		t.Fatalf("transfer accepted expired consent: %+v, %v", result, err)
+	}
+	if ok, _, err := consent.HasValidConsent(ctx, grant.TenantID, grant.SubjectID, grant.Purpose); ok || err != nil {
+		t.Fatalf("expired consent matched: active=%v err=%v", ok, err)
+	}
+	if saved, err := st.GetConsent(ctx, grant.TenantID, rec.ID); err != nil || saved.Status != store.ConsentGranted {
+		t.Fatalf("consent check changed stored record: %+v, %v", saved, err)
+	}
+}
+
+func TestDSARFulfillmentDeadlines(t *testing.T) {
+	_, dsar, _, _, _, _ := misuseServices()
+	for right, days := range map[store.DSARRight]int{
+		store.RightAccess: 7, store.RightObjection: 14, store.RightRectification: 14,
+		store.RightErasure: 14, store.RightRestriction: 14, store.RightPortability: 30,
+	} {
+		rec, err := dsar.Submit(context.Background(), SubmitDSARRequest{TenantID: "test", SubjectID: "test", RightType: right})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := rec.SubmittedAt.AddDate(0, 0, days); !rec.DueAt.Equal(want) {
+			t.Errorf("%s due at %v, want %v", right, rec.DueAt, want)
+		}
 	}
 }
 

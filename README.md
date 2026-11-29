@@ -1,11 +1,10 @@
 # Kenya Compliance Vault
 
-A Go library and HTTP service for **Kenya DPA 2019 / ODPC compliance** and
-**KICA §§83B/83P electronic signatures**. It encrypts documents, records consent,
+A Go library and HTTP service for **Kenya DPA 2019 / ODPC workflows** and
+**electronic signing evidence**. It encrypts documents, records consent,
 handles data-subject requests, tracks breaches and transfers, manages retention,
-and writes a tamper-evident audit log. It also includes a self-hosted
-SignuDoc-style signing workflow and an optional adapter for a separate SignuDoc
-server.
+and writes a tamper-evident audit log. Signing can run in the Go application
+or through a separately deployed SignuDoc server.
 
 > This documentation assumes you know nothing about the project. Start with
 > [Getting started](docs/getting-started.md), then use the other guides as a
@@ -13,18 +12,13 @@ server.
 
 ---
 
-## What this is — and what it is not
+## When integrating into another project
 
-| It **is** | It **is not** |
-|---|---|
-| An importable Go package, a CLI, and an HTTP/JSON API | A replacement for your whole application |
-| A self-hosted e-signature engine (envelopes, links, tokens, seals) | A SignuDoc server, and it does not start one |
-| An optional **client** for a separately deployed SignuDoc instance | An email/SMS sender or a recipient-facing signing website |
-| An encrypted blob store with SHA-256 sidecars | A key-management service (you supply/protect the AES key) |
-| An ODPC readiness/verification engine | Legal advice or a guarantee of regulatory compliance |
-
-You can use **native signing with no SignuDoc at all**. See
-[Link-based signing, step by step](docs/esign-signudoc.md#link-based-signing-step-by-step).
+Import the module root in a Go application or use the Python and TypeScript
+SDKs against the HTTP API. For production, configure durable SQL and blob
+storage, load stable keys, and bind authenticated tenant and actor IDs when
+mounting the API. The host application handles operation permissions and
+signing-link delivery. [Production deployment](docs/security.md)
 
 ---
 
@@ -55,7 +49,7 @@ func main() {
     })
     if err != nil { panic(err) }
 
-    // Read it back and verify its SHA-256 sidecar.
+    // Read back the document and verify its SHA-256 digest.
     _, data, err := v.DownloadDocument(ctx, "gck", doc.ID, "admin")
     if err != nil { panic(err) }
 
@@ -99,15 +93,15 @@ Full payloads, code in all three SDKs, security notes and failure cases:
 | Mode | When to use | How |
 |---|---|---|
 | In-memory | Tests, demos | `cv.NewMemoryVault()` or `vault.New(vault.Config{AutoMigrate: true})` |
-| Dedicated SQLite | Single-service production | `cv.OpenVault(cv.DialectSQLite, "./vault.db")` |
-| Dedicated PostgreSQL/MySQL | Shared production infrastructure | `cv.OpenVault(cv.DialectPostgres, dsn)` |
-| Shared app database | Add compliance tables next to your app tables | `cv.OpenSharedVault(db, dialect, "kcv_")` or `vault.Config{SharedSQLDB: db}` |
+| Dedicated SQLite | Single-service deployment | `cv.New` with `Dialect`, `DSN`, and durable blob and key configuration |
+| Dedicated PostgreSQL or MySQL/MariaDB | Production database service | Same configuration with the corresponding dialect |
+| Shared app database | Add prefixed compliance tables near app tables | `cv.New` with `SharedSQLDB`, `Dialect`, and durable blob and key configuration |
 | Split audit DB | WORM/separate audit storage | `vault.Config{AuditDBDSN: ...}` (uses `store.SplitStore`) |
 | NoSQL/MongoDB-like | Custom document store | `store/nosql.NewStore(driverName, collectionStore)` |
 
-Filesystem blobs: set `BlobDir` (or `--blob-dir`) to keep encrypted blobs on
-disk; otherwise memory is used. All filesystem access is confined to that
-directory, including symlink targets.
+Set `BlobDir` and `EncryptionKey` to keep encrypted blobs on disk. The Go
+convenience constructors `OpenVault` and `OpenSharedVault` open SQL metadata
+storage with in-memory blobs and generated signing keys.
 
 See [`docs/architecture.md`](docs/architecture.md) for diagrams, table layout
 and key-management guidance.
@@ -116,26 +110,25 @@ and key-management guidance.
 
 ## HTTP API and CLI
 
-Start the API and embedded Compliance Studio UI:
+Start a local demo at `http://127.0.0.1:8090/ui/`.
 
 ```bash
 go build -o bin/kenya-compliance-vault ./cli
-./bin/kenya-compliance-vault serve --addr :8090 --db-dialect sqlite --db-dsn ./vault.db
-# open http://localhost:8090/ui/
+./bin/kenya-compliance-vault serve --db-dialect memory
 ```
 
-Or mount it inside an existing Go HTTP service:
+Mount it inside an existing Go HTTP service.
 
 ```go
 mux := http.NewServeMux()
-_, err := cv.Mount(mux, v, cv.MountOptions{Prefix: "/api/compliance"})
+_, err := cv.Mount(mux, v, cv.MountOptions{
+    Prefix: "/api/compliance", RequireIdentity: true,
+})
 ```
 
-There is **no built-in authentication** — put the service behind your own auth
-layer or reverse proxy. All request bodies are capped at 32 MiB. Misspelled
-dialects and enum values are rejected with helpful "did you mean" errors.
-
-Reference: [`docs/api-and-cli.md`](docs/api-and-cli.md).
+Wrap the mux with application authentication and authorization middleware that
+calls `cv.WithIdentity`. The HTTP body cap is 32 MiB, including JSON and base64
+overhead. [HTTP API and CLI reference](docs/api-and-cli.md)
 
 ---
 
@@ -171,6 +164,11 @@ KICA exclusions, guardian consent) before making a request.
 ```bash
 go vet ./...
 go test -race -count=1 ./...
+govulncheck ./...
 node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
 (cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests -v)
 ```
+
+Use a patched Go 1.26 or newer toolchain. The storage conformance suite
+accepts PostgreSQL and MySQL/MariaDB DSNs for disposable test databases.
+[Build and test instructions](docs/architecture.md#building-and-testing)

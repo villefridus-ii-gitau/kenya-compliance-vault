@@ -67,7 +67,7 @@ func WalkAudit(ctx context.Context, st Store, tenantID string, visit func(*Audit
 	if walker, ok := st.(AuditWalker); ok {
 		return walker.WalkAudit(ctx, tenantID, visit)
 	}
-	entries, err := st.ListAudit(ctx, Filter{TenantID: tenantID})
+	entries, err := st.ListAudit(ctx, Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return err
 	}
@@ -88,19 +88,23 @@ var ErrNotConfigured = errors.New("store backend is not configured")
 
 // Filter constrains list queries across Store implementations.
 type Filter struct {
-	TenantID  string
-	SubjectID string
-	Status    string
-	Category  string
-	Purpose   string
-	EntityID  string
-	Limit     int
-	Offset    int
+	TenantID string
+	// ExactTenant scopes even an empty TenantID to legacy empty-tenant records.
+	// An empty TenantID without ExactTenant lists records across tenants.
+	ExactTenant bool
+	SubjectID   string
+	Status      string
+	Category    string
+	Purpose     string
+	EntityID    string
+	Limit       int
+	Offset      int
 }
 
 // Store defines the database-agnostic persistence interface for Kenya Compliance Vault.
 // Callers may use a shared host application database (store/sql.NewFromStdDB), a
 // separate dedicated SQL database (store/sql.Open), a hybrid SplitStore, or a NoSQL store.
+// Item lookups that take a tenant ID must match it exactly, including an empty ID.
 type Store interface {
 	Migrate(ctx context.Context) error
 	DriverInfo() string
@@ -112,6 +116,7 @@ type Store interface {
 
 	SaveEnvelope(ctx context.Context, env *Envelope) error
 	GetEnvelope(ctx context.Context, tenantID, id string) (*Envelope, error)
+	// GetEnvelopeByExternalID returns ErrConflict if more than one envelope matches.
 	GetEnvelopeByExternalID(ctx context.Context, externalID string) (*Envelope, error)
 	ListEnvelopes(ctx context.Context, f Filter) ([]*Envelope, error)
 

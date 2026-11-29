@@ -2,11 +2,15 @@ package esign
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
@@ -102,7 +106,7 @@ func TestSequentialSigningKICA83BAndSealTamperDetection(t *testing.T) {
 	}
 
 	ver, err := eng.VerifySeal(ctx, "gck", env.ID)
-	if err != nil || !ver.Valid || !ver.KICACompliant {
+	if err != nil || !ver.Valid || ver.KICACompliant || completed.Seal.KICACompliant {
 		t.Fatalf("expected valid KICA §83P seal, got %+v err=%v", ver, err)
 	}
 
@@ -119,20 +123,50 @@ func TestSignuDocExternalAdapterAndWebhookHMAC(t *testing.T) {
 	st := nosql.NewMemoryStore()
 	aud := audit.NewLogger(st)
 
-	var seenAuth, seenIdem string
 	sdMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/envelopes" || r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		seenAuth = r.Header.Get("Authorization")
-		seenIdem = r.Header.Get("Idempotency-Key")
+		if r.Header.Get("Authorization") != "Bearer sdk_live_abc" || r.Header.Get("Idempotency-Key") == "" {
+			t.Error("dispatch is missing authentication or an idempotency key")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var data struct {
+			Signers []struct{ Ref string }
+			Fields  []struct {
+				Signer   string
+				Required bool
+			}
+			Send struct{ PermittedUseConfirmed bool }
+		}
+		if err := json.Unmarshal([]byte(r.FormValue("data")), &data); err != nil ||
+			len(data.Signers) != 1 || data.Signers[0].Ref != "s1" ||
+			len(data.Fields) != 1 || data.Fields[0].Signer != "s1" || !data.Fields[0].Required || !data.Send.PermittedUseConfirmed {
+			t.Errorf("invalid dispatch data: %+v (%v)", data, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, err := io.ReadAll(file)
+		_ = file.Close()
+		if err != nil || string(raw) != "%PDF-1.4" {
+			t.Errorf("dispatch file = %q (%v)", raw, err)
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "sd_ext_999", "status": "sent"})
 	}))
 	defer sdMock.Close()
 
-	secret := "whsec_test_123"
+	webhookKey := make([]byte, 32)
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(webhookKey)
 	client := NewSignuDocClient(SignuDocConfig{
 		BaseURL:       sdMock.URL,
 		APIKey:        "sdk_live_abc",
@@ -142,24 +176,45 @@ func TestSignuDocExternalAdapterAndWebhookHMAC(t *testing.T) {
 	pdf := []byte("%PDF-1.4")
 	doc := &store.Document{ID: "doc_1", TenantID: "gck", FileName: "consent.pdf", SHA256: crypto.SHA256Hex(pdf)}
 	env, err := client.SendToSignuDoc(ctx, "gck", doc, pdf, "Care Consent", "consent_form",
-		[]store.Signer{{ID: "s1", Name: "Jane", Email: "jane@example.ke", Order: 1}}, nil, "admin")
+		[]store.Signer{{ID: "s1", Name: "Jane", Email: "jane@example.ke", Order: 1}},
+		[]store.SignatureField{{Type: store.FieldSignature, SignerID: "s1", Page: 1, Width: 0.2, Height: 0.1}},
+		"admin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seenAuth != "Bearer sdk_live_abc" || seenIdem == "" || env.ExternalID != "sd_ext_999" {
-		t.Fatalf("unexpected SignuDoc dispatch: auth=%q idem=%q env=%+v", seenAuth, seenIdem, env)
+	if env.ExternalID != "sd_ext_999" {
+		t.Fatalf("unexpected dispatch: %+v", env)
 	}
 
-	whBody := []byte(`{"event":"envelope.completed","envelope_id":"sd_ext_999"}`)
-	if _, err := client.VerifyAndIngestWebhook(ctx, "sha256=bad", whBody); !errors.Is(err, ErrInvalidWebhookSignature) {
-		t.Fatalf("expected ErrInvalidWebhookSignature, got %v", err)
+	whBody := []byte(`{"type":"envelope.completed","timestamp":"2026-11-20T09:00:00Z","data":{"envelope":{"id":"sd_ext_999","signers":[{"ref":"s1","status":"signed","signedAt":"2026-11-20T08:59:00Z"}]}}}`)
+	signed := func(body []byte, at time.Time) http.Header {
+		const id = "msg_signudoc_test"
+		timestamp := strconv.FormatInt(at.Unix(), 10)
+		mac := hmac.New(sha256.New, webhookKey)
+		_, _ = io.WriteString(mac, id+"."+timestamp+".")
+		_, _ = mac.Write(body)
+		headers := make(http.Header)
+		headers.Set("Webhook-Id", id)
+		headers.Set("Webhook-Timestamp", timestamp)
+		headers.Set("Webhook-Signature", "v1,invalid v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		return headers
 	}
-	sig := "sha256=" + crypto.SignWebhookHMAC(secret, whBody)
-	updated, err := client.VerifyAndIngestWebhook(ctx, sig, whBody)
-	if err != nil || updated.Status != store.EnvelopeCompleted {
+	headers := signed(whBody, time.Now())
+	if _, err := client.VerifyAndIngestWebhookDelivery(ctx, headers, []byte("{}")); !errors.Is(err, ErrInvalidWebhookSignature) {
+		t.Fatalf("changed delivery should fail signature verification: %v", err)
+	}
+	if _, err := client.VerifyAndIngestWebhookDelivery(ctx, signed(whBody, time.Now().Add(-6*time.Minute)), whBody); !errors.Is(err, ErrInvalidWebhookSignature) {
+		t.Fatalf("stale delivery should fail timestamp verification: %v", err)
+	}
+	updated, err := client.VerifyAndIngestWebhookDelivery(ctx, headers, whBody)
+	if err != nil || updated.Status != store.EnvelopeCompleted || updated.Signers[0].Status != store.SignerSigned {
 		t.Fatalf("webhook ingest failed: err=%v updated=%+v", err, updated)
 	}
-	if !strings.Contains(updated.ExternalProvider, "signudoc") {
-		t.Fatalf("expected signudoc provider, got %s", updated.ExternalProvider)
+	if repeated, err := client.VerifyAndIngestWebhookDelivery(ctx, headers, whBody); err != nil || repeated.Revision != updated.Revision {
+		t.Fatalf("repeated delivery changed state: %+v (%v)", repeated, err)
+	}
+	testBody := []byte(`{"type":"webhook.test"}`)
+	if env, err := client.VerifyAndIngestWebhookDelivery(ctx, signed(testBody, time.Now()), testBody); env != nil || err != nil {
+		t.Fatalf("signudoc webhook.test = %+v (%v)", env, err)
 	}
 }

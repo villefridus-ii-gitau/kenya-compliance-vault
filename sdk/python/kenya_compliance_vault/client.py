@@ -10,11 +10,12 @@ from __future__ import annotations
 import base64
 import difflib
 import json
+import math
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 PREDEFINED_ROUTES: Dict[str, str] = {
     "vault.health": "/health",
@@ -62,7 +63,8 @@ _SENSITIVE_KEYS = {
     "phone", "phone_number", "mobile", "mobile_number", "guardian_phone", "emergency_contact",
     "email", "email_address", "address", "physical_address", "postal_address",
     "birth_date", "birthdate", "dob", "diagnosis", "icd10", "medication", "clinical_notes",
-    "password", "token", "secret", "api_key", "authorization", "kra_pin", "bank_account",
+    "password", "token", "access_token", "refresh_token", "signing_token",
+    "secret", "api_key", "authorization", "kra_pin", "bank_account",
     "mpesa_number", "contact", "guardian_name", "guardian_id", "patient_name", "client_name",
 }
 
@@ -87,6 +89,8 @@ _FIELD_TYPE_ALIASES = {
 }
 
 MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
+_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+_COMPACT_SENSITIVE_KEYS = {key.replace("_", "") for key in _SENSITIVE_KEYS}
 
 
 def canonicalize_value(value: Any) -> str:
@@ -124,6 +128,13 @@ def require_text(field: str, value: Any) -> str:
     return value.strip()
 
 
+def _envelope_segment(value: str) -> str:
+    envelope_id = require_text("envelope_id", value)
+    if envelope_id in (".", ".."):
+        raise ValueError("envelope_id must be a record identifier")
+    return urllib.parse.quote(envelope_id, safe="")
+
+
 def require_object(field: str, value: Any) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{field} must be a JSON object")
@@ -139,20 +150,21 @@ def _looks_like_email(value: str) -> bool:
 def redact_kenya_pii(payload: Any, _seen: Optional[set] = None) -> Any:
     """Recursively mask Kenya PII keys and phone/email/KRA/ID patterns.
 
-    Cyclic structures are handled by returning the original container reference
-    instead of recursing forever.
+    Cyclic references and structures past the nesting limit are cleared.
     """
     if _seen is None:
         _seen = set()
+    if len(_seen) >= 256:
+        return None
     if isinstance(payload, dict):
         ident = id(payload)
         if ident in _seen:
-            return payload
+            return None
         _seen.add(ident)
         try:
             out: Dict[str, Any] = {}
             for k, v in payload.items():
-                if canonicalize_value(k) in _SENSITIVE_KEYS:
+                if canonicalize_value(k).replace("_", "") in _COMPACT_SENSITIVE_KEYS:
                     out[k] = "[REDACTED]"
                 else:
                     out[k] = redact_kenya_pii(v, _seen)
@@ -162,7 +174,7 @@ def redact_kenya_pii(payload: Any, _seen: Optional[set] = None) -> Any:
     if isinstance(payload, (list, tuple, set)):
         ident = id(payload)
         if ident in _seen:
-            return payload
+            return None
         _seen.add(ident)
         try:
             return [redact_kenya_pii(x, _seen) for x in payload]
@@ -171,22 +183,47 @@ def redact_kenya_pii(payload: Any, _seen: Optional[set] = None) -> Any:
     if isinstance(payload, str):
         s = re.sub(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", payload)
         s = re.sub(r"(\+?254|0)(7|1)\d{8}\b", "[REDACTED_PHONE]", s)
-        s = re.sub(r"\b[AP]\d{9}[A-Z]\b", "[REDACTED_KRA_PIN]", s)
+        s = re.sub(r"\b[AP]\d{9}[A-Z]\b", "[REDACTED_KRA_PIN]", s, flags=re.IGNORECASE)
         s = re.sub(r"\b\d{8}\b", "[REDACTED_ID]", s)
         return s
     return payload
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class ComplianceVaultClient:
     """HTTP client for Kenya Compliance Vault (`kenya-compliance-vault serve`)."""
 
-    def __init__(self, base_url: str = "http://localhost:8090") -> None:
+    def __init__(
+        self,
+        base_url: str = "http://localhost:8090",
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: float = 15,
+    ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url is required")
-        parsed = urllib.parse.urlparse(base_url.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"base_url must be an absolute http:// or https:// URL (got {base_url!r})")
-        self.base_url = base_url.strip().rstrip("/")
+        address = base_url.strip()
+        if any(ord(char) <= 32 or ord(char) == 127 for char in address):
+            raise ValueError("base_url is not a valid URL")
+        try:
+            parsed = urllib.parse.urlsplit(address)
+            parsed.port  # Validate the port before making requests.
+        except ValueError:
+            raise ValueError("base_url is not a valid URL") from None
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("base_url must be an absolute http:// or https:// URL")
+        if parsed.username is not None or "?" in address or "#" in address:
+            raise ValueError("base_url must not contain credentials, a query, or a fragment")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        self.base_url = address.rstrip("/")
+        self._headers = dict(headers or {})
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirect())
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", PREDEFINED_ROUTES["vault.health"])
@@ -210,15 +247,15 @@ class ComplianceVaultClient:
             raise ValueError("content must be bytes")
         if len(content) == 0:
             raise ValueError("document data must not be empty")
-        if len(content) > MAX_DOCUMENT_BYTES:
-            raise ValueError(f"document exceeds the {MAX_DOCUMENT_BYTES} byte limit")
+        if 4 * ((len(content) + 2) // 3) >= _MAX_REQUEST_BODY_BYTES:
+            raise ValueError("document cannot fit in the 32 MiB HTTP request limit as base64")
         return self._request("POST", PREDEFINED_ROUTES["vault.documents"], {
             "tenant_id": tenant,
             "owner_id": owner,
             "category": category or "general",
             "file_name": name,
             "classification": normalize_choice("classification", classification, _CLASSIFICATIONS, _CLASSIFICATION_ALIASES),
-            "data_base64": base64.b64encode(bytes(content)).decode("ascii"),
+            "data_base64": base64.b64encode(content).decode("ascii"),
         })
 
     def grant_consent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -227,11 +264,11 @@ class ComplianceVaultClient:
         out["subject_id"] = require_text("subject_id", data.get("subject_id"))
         out["purpose"] = require_text("purpose", data.get("purpose"))
         out["policy_version"] = require_text("policy_version", data.get("policy_version"))
-        if data.get("is_minor") is True:
+        if "subject_type" in data:
+            out["subject_type"] = normalize_choice("subject_type", data["subject_type"], _SUBJECT_TYPES, {"minor": "child"})
+        if data.get("is_minor") is True or out.get("subject_type") == "child":
             for field in ("guardian_id", "guardian_name", "guardian_relation"):
                 out[field] = require_text(field, data.get(field))
-        if "subject_type" in data:
-            out["subject_type"] = normalize_choice("subject_type", data["subject_type"], _SUBJECT_TYPES)
         if "lawful_basis" in data:
             out["lawful_basis"] = normalize_choice("lawful_basis", data["lawful_basis"], _LAWFUL_BASES)
         if "proof_method" in data:
@@ -296,27 +333,27 @@ class ComplianceVaultClient:
 
     def send_envelope(self, tenant_id: str, envelope_id: str, actor_id: str = "api") -> Dict[str, Any]:
         tenant = require_text("tenant_id", tenant_id)
-        env_id = require_text("envelope_id", envelope_id)
+        env_id = _envelope_segment(envelope_id)
         return self._request(
             "POST",
-            f"{PREDEFINED_ROUTES['esign.envelopes']}/{urllib.parse.quote(env_id, safe='')}/send"
+            f"{PREDEFINED_ROUTES['esign.envelopes']}/{env_id}/send"
             f"?tenant_id={urllib.parse.quote(tenant, safe='')}",
             {"tenant_id": tenant, "actor_id": actor_id},
         )
 
     def sign_envelope(self, envelope_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        env_id = require_text("envelope_id", envelope_id)
+        env_id = _envelope_segment(envelope_id)
         data = require_object("sign payload", payload)
         out = dict(data)
         out["signer_id"] = require_text("signer_id", data.get("signer_id"))
-        return self._request("POST", f"{PREDEFINED_ROUTES['esign.envelopes']}/{urllib.parse.quote(env_id, safe='')}/sign", out)
+        return self._request("POST", f"{PREDEFINED_ROUTES['esign.envelopes']}/{env_id}/sign", out)
 
     def verify_seal(self, tenant_id: str, envelope_id: str) -> Dict[str, Any]:
         tenant = require_text("tenant_id", tenant_id)
-        env_id = require_text("envelope_id", envelope_id)
+        env_id = _envelope_segment(envelope_id)
         return self._request(
             "GET",
-            f"{PREDEFINED_ROUTES['esign.envelopes']}/{urllib.parse.quote(env_id, safe='')}/verify"
+            f"{PREDEFINED_ROUTES['esign.envelopes']}/{env_id}/verify"
             f"?tenant_id={urllib.parse.quote(tenant, safe='')}",
         )
 
@@ -341,18 +378,21 @@ class ComplianceVaultClient:
         return self._request("POST", PREDEFINED_ROUTES["vault.verify.run"], {"tenant_id": require_text("tenant_id", tenant_id)})
 
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        data = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8") if payload is not None else None
+        if data is not None and len(data) > _MAX_REQUEST_BODY_BYTES:
+            raise ValueError("JSON exceeds the 32 MiB HTTP request limit")
         req = urllib.request.Request(
             f"{self.base_url}{path}",
             data=data,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={**self._headers, "Content-Type": "application/json", "Accept": "application/json"},
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with self._opener.open(req, timeout=self._timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"{method} {path} failed ({exc.code}): {body}") from exc
+            with exc:
+                body = exc.read(8192).decode("utf-8", errors="replace")
+            raise RuntimeError(f"{method} {path.partition('?')[0]} failed ({exc.code}): {body}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"{method} {path} failed: {exc.reason}") from exc
+            raise RuntimeError(f"{method} {path.partition('?')[0]} failed: {exc.reason}") from exc

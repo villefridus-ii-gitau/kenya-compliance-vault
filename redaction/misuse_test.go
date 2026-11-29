@@ -1,6 +1,7 @@
 package redaction
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -46,6 +47,24 @@ func TestTypedMapsSlicesAndCycles(t *testing.T) {
 	result := RedactValue(cyclic).(map[string]any)
 	if result["phone"] != "[REDACTED]" {
 		t.Fatalf("cycle handling lost redaction: %v", result["phone"])
+	}
+	self := make([]any, 1)
+	self[0] = self
+	mixed, err := json.Marshal(RedactValue(map[string]any{
+		"cycle": cyclic, "slice": self, "array": [1]string{"0712345678"},
+		"custom": json.RawMessage(`{"nationalId":"sensitive-value","accessToken":"another-secret","count":9007199254740993}`),
+		"struct": struct{ FullName string }{FullName: "Jane Wanjiku"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"0712345678", "sensitive-value", "another-secret", "Jane Wanjiku"} {
+		if strings.Contains(string(mixed), secret) {
+			t.Fatalf("redaction output contained %q: %s", secret, mixed)
+		}
+	}
+	if !strings.Contains(string(mixed), "9007199254740993") {
+		t.Fatalf("redaction lost numeric precision: %s", mixed)
 	}
 
 	// When the value type cannot hold the marker string, clear the field rather

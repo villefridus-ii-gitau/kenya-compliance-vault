@@ -13,7 +13,8 @@ function client(): KenyaComplianceVaultClient {
 }
 
 test('baseUrl and enum helpers reject misspelled input', () => {
-  for (const bad of ['', '   ', 'localhost:8090', 'ftp://example.com', 'http://']) {
+  for (const bad of ['', '   ', 'localhost:8090', 'ftp://example.com', 'http://',
+    'https:example.com', 'https://user:secret@example.com', 'https://example.com/?key=secret']) {
     assert.throws(() => new KenyaComplianceVaultClient(bad), SDKValidationError, `baseUrl ${bad}`);
   }
   assert.equal(canonicalizeValue('  Will-Codicil '), 'will_codicil');
@@ -112,10 +113,32 @@ test('path segments are escaped and blank identifiers rejected', async () => {
   try {
     const c = new KenyaComplianceVaultClient(`http://127.0.0.1:${address.port}`);
     await assert.rejects(c.sendEnvelope('gck', '   '), SDKValidationError);
+    await assert.rejects(c.sendEnvelope('gck', '..'), SDKValidationError);
     await assert.rejects(c.verifySeal('', 'env_1'), SDKValidationError);
     await assert.rejects(c.checkConsent('gck', '', 'care'), SDKValidationError);
     await c.sendEnvelope('gck & co', 'env/1?x');
     assert.ok(seen[0]?.includes('/v1/envelopes/env%2F1%3Fx/send?tenant_id=gck%20%26%20co'), seen[0]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('authenticated mounted requests stop at redirects', async () => {
+  const seen: Array<{ path: string; authorization: string | undefined }> = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ path: req.url ?? '', authorization: req.headers.authorization });
+    res.writeHead(307, { Location: '/other' });
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('unexpected server address');
+  try {
+    const c = new KenyaComplianceVaultClient(`http://127.0.0.1:${address.port}/prefix/`, {
+      headers: { Authorization: 'Bearer sdk-test-credential' },
+    });
+    await assert.rejects(c.health(), /GET \/health failed/);
+    assert.deepEqual(seen, [{ path: '/prefix/health', authorization: 'Bearer sdk-test-credential' }]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

@@ -20,7 +20,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/mwangigitau/kenya-compliance-vault/api"
 	"github.com/mwangigitau/kenya-compliance-vault/audit"
@@ -55,6 +57,8 @@ type (
 	AuditEvent            = audit.Event
 	SignRequest           = esign.SignRequest
 	CreateEnvelopeRequest = esign.CreateEnvelopeRequest
+	SignerChallenge       = esign.SignerChallenge
+	SignerVerifier        = esign.SignerVerifier
 	SignuDocConfig        = esign.SignuDocConfig
 	Dialect               = sqlstore.Dialect
 	SQLOptions            = sqlstore.Options
@@ -119,24 +123,28 @@ const (
 
 // Error sentinels exported for errors.Is checks.
 var (
-	ErrNotFound                   = store.ErrNotFound
-	ErrBlobNotFound               = storage.ErrBlobNotFound
-	ErrBlobTampered               = storage.ErrBlobTampered
-	ErrInvalidKeySize             = crypto.ErrInvalidKeySize
-	ErrInvalidSigningKey          = crypto.ErrInvalidSigningKey
-	ErrTokenTooLarge              = crypto.ErrTokenTooLarge
-	ErrInvalidClassification      = vault.ErrInvalidClassification
-	ErrDocumentTooLarge           = vault.ErrDocumentTooLarge
-	ErrBlobTooLarge               = storage.ErrBlobTooLarge
-	ErrNotConfigured              = store.ErrNotConfigured
-	ErrInvalidSigningToken        = esign.ErrInvalidSigningToken
-	ErrOutOfOrderSigner           = esign.ErrOutOfOrderSigner
-	ErrKICAExcludedDocument       = esign.ErrKICAExcludedDocument
-	ErrInvalidWebhookSignature    = esign.ErrInvalidWebhookSignature
-	ErrWebhookNotConfigured       = esign.ErrWebhookNotConfigured
-	ErrGuardianConsentRequired    = odpc.ErrGuardianConsentRequired
-	ErrCrossBorderTransferBlocked = odpc.ErrCrossBorderTransferBlocked
-	ErrLegalHoldActive            = odpc.ErrLegalHoldActive
+	ErrNotFound                      = store.ErrNotFound
+	ErrConflict                      = store.ErrConflict
+	ErrBlobNotFound                  = storage.ErrBlobNotFound
+	ErrBlobTampered                  = storage.ErrBlobTampered
+	ErrInvalidKeySize                = crypto.ErrInvalidKeySize
+	ErrEncryptionKeyRequired         = vault.ErrEncryptionKeyRequired
+	ErrInvalidSigningKey             = crypto.ErrInvalidSigningKey
+	ErrTokenTooLarge                 = crypto.ErrTokenTooLarge
+	ErrInvalidClassification         = vault.ErrInvalidClassification
+	ErrDocumentTooLarge              = vault.ErrDocumentTooLarge
+	ErrBlobTooLarge                  = storage.ErrBlobTooLarge
+	ErrNotConfigured                 = store.ErrNotConfigured
+	ErrInvalidSigningToken           = esign.ErrInvalidSigningToken
+	ErrSignerVerificationFailed      = esign.ErrSignerVerificationFailed
+	ErrSignerVerificationUnavailable = esign.ErrSignerVerificationUnavailable
+	ErrOutOfOrderSigner              = esign.ErrOutOfOrderSigner
+	ErrKICAExcludedDocument          = esign.ErrKICAExcludedDocument
+	ErrInvalidWebhookSignature       = esign.ErrInvalidWebhookSignature
+	ErrWebhookNotConfigured          = esign.ErrWebhookNotConfigured
+	ErrGuardianConsentRequired       = odpc.ErrGuardianConsentRequired
+	ErrCrossBorderTransferBlocked    = odpc.ErrCrossBorderTransferBlocked
+	ErrLegalHoldActive               = odpc.ErrLegalHoldActive
 )
 
 // ---- Vault construction -------------------------------------------------
@@ -144,28 +152,44 @@ var (
 // New initializes a compliance vault (migrate tables by setting Config.AutoMigrate).
 func New(cfg Config) (*Vault, error) { return vault.New(cfg) }
 
+// NewContext initializes a vault using ctx for startup checks and migrations.
+func NewContext(ctx context.Context, cfg Config) (*Vault, error) { return vault.NewContext(ctx, cfg) }
+
 // NewVault is an alias for New.
 func NewVault(cfg Config) (*Vault, error) { return vault.New(cfg) }
 
 // NewMemoryVault returns a ready-to-use, zero-setup vault backed by in-memory
-// stores. It is ideal for tests, demos and embedding in a host application.
+// stores. It is intended for tests and demos.
 func NewMemoryVault() (*Vault, error) { return vault.New(Config{AutoMigrate: true}) }
 
 // OpenVault opens (and migrates) a dedicated SQL compliance database. The
 // driver for postgres, mysql and sqlite is already registered by this package.
+// Use New with a persistent blob store and signing key for durable documents.
 func OpenVault(dialect Dialect, dsn string) (*Vault, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("dsn is required for a dedicated SQL vault")
+	}
 	return vault.New(Config{Dialect: dialect, DSN: dsn, AutoMigrate: true, TablePrefix: "kcv_"})
 }
 
 // OpenSharedVault reuses the host application's *sql.DB, isolating compliance
 // tables under prefix (use tablePrefix "kcv_" by default when empty).
+// Use New to configure persistent blobs and signing keys.
 func OpenSharedVault(db *sql.DB, dialect Dialect, tablePrefix string) (*Vault, error) {
+	if db == nil {
+		return nil, fmt.Errorf("shared SQL database is required")
+	}
 	return vault.New(Config{SharedSQLDB: db, Dialect: dialect, TablePrefix: tablePrefix, AutoMigrate: true})
 }
 
 // Mount attaches all vault HTTP endpoints to mux under opts.Prefix.
 func Mount(mux *http.ServeMux, v *Vault, opts MountOptions) (*Server, error) {
 	return api.Mount(mux, v, opts)
+}
+
+// WithIdentity binds an authenticated tenant and actor to an HTTP request context.
+func WithIdentity(ctx context.Context, tenantID, actorID string) context.Context {
+	return api.WithIdentity(ctx, tenantID, actorID)
 }
 
 // NewServer returns an independently routable HTTP server for v.

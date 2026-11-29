@@ -4,10 +4,12 @@
 package redaction
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/mwangigitau/kenya-compliance-vault/values"
 )
@@ -25,7 +27,8 @@ var sensitiveKeys = map[string]bool{
 	"email": true, "email_address": true, "address": true, "physical_address": true, "postal_address": true,
 	"birth_date": true, "birthdate": true, "dob": true,
 	"diagnosis": true, "icd10": true, "medication": true, "clinical_notes": true,
-	"password": true, "token": true, "secret": true, "api_key": true, "authorization": true,
+	"password": true, "token": true, "access_token": true, "refresh_token": true, "signing_token": true,
+	"secret": true, "api_key": true, "authorization": true,
 	"kra_pin": true, "bank_account": true, "account_number": true, "mpesa_number": true,
 	"text": true, "contact": true, "identifier": true, "guardian_name": true, "guardian_id": true,
 	"patient_name": true, "client_name": true, "subject_name": true, "full_name_and_id": true,
@@ -35,14 +38,22 @@ var sensitiveKeys = map[string]bool{
 var (
 	kenyaPhonePattern = regexp.MustCompile(`(\+?254|0)(7|1)\d{8}\b`)
 	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	kraPINPattern     = regexp.MustCompile(`\b[AP]\d{9}[A-Z]\b`)
+	kraPINPattern     = regexp.MustCompile(`(?i)\b[AP]\d{9}[A-Z]\b`)
 	nationalIDPattern = regexp.MustCompile(`\b\d{8}\b`)
 )
+
+var compactSensitiveKeys = func() map[string]bool {
+	keys := make(map[string]bool, len(sensitiveKeys))
+	for key := range sensitiveKeys {
+		keys[strings.ReplaceAll(key, "_", "")] = true
+	}
+	return keys
+}()
 
 // sensitiveKey canonicalizes keys so "Full Name", "full-name", "FULL  NAME"
 // and "full_name" are all treated as the same sensitive field.
 func sensitiveKey(key string) bool {
-	return sensitiveKeys[values.Canonical(key)]
+	return compactSensitiveKeys[strings.ReplaceAll(values.Canonical(key), "_", "")]
 }
 
 // RedactString scrubs Kenyan phone numbers, emails, KRA PINs, and 8-digit national IDs from free text.
@@ -70,33 +81,49 @@ func RedactString(s string) string {
 type visit struct {
 	typ reflect.Type
 	ptr uintptr
+	len int
 }
 
 // RedactValue recursively masks sensitive fields and patterns inside maps,
 // slices, arrays, pointers and strings. Cycles are detected so arbitrary caller
-// data structures cannot make this function recurse forever.
+// data structures cannot make this function recurse forever. Cyclic references
+// are cleared, and values with custom JSON representations are scrubbed as JSON.
 func RedactValue(v any) any {
 	return redact(v, make(map[visit]bool))
 }
 
 func redact(v any, seen map[visit]bool) any {
-	if v == nil {
+	if v == nil || len(seen) >= 256 {
 		return nil
 	}
 	switch typed := v.(type) {
 	case string:
 		return RedactString(typed)
+	case json.Number, time.Time:
+		return v
 	case map[string]any:
 		return redactStringMap(typed, seen)
 	case []any:
+		if typed == nil {
+			return typed
+		}
+		rv := reflect.ValueOf(typed)
+		vst := visit{typ: rv.Type(), ptr: rv.Pointer(), len: len(typed)}
+		if seen[vst] {
+			return nil
+		}
+		seen[vst] = true
+		defer delete(seen, vst)
 		out := make([]any, len(typed))
 		for i, item := range typed {
 			out[i] = redact(item, seen)
 		}
 		return out
 	}
-
 	rv := reflect.ValueOf(v)
+	if _, ok := v.(json.Marshaler); ok && (rv.Kind() != reflect.Pointer || !rv.IsNil()) {
+		return redactEncoded(v, seen)
+	}
 	switch rv.Kind() {
 	case reflect.Interface:
 		if rv.IsNil() {
@@ -109,25 +136,24 @@ func redact(v any, seen map[visit]bool) any {
 		}
 		vst := visit{typ: rv.Type(), ptr: rv.Pointer()}
 		if seen[vst] {
-			return v
+			return nil
 		}
 		seen[vst] = true
 		defer delete(seen, vst)
 		out := redact(rv.Elem().Interface(), seen)
-		ov := reflect.ValueOf(out)
-		if ov.IsValid() && ov.Type().AssignableTo(rv.Type().Elem()) {
-			ptr := reflect.New(rv.Type().Elem())
-			ptr.Elem().Set(ov)
-			return ptr.Interface()
-		}
-		return v
+		ptr := reflect.New(rv.Type().Elem())
+		ptr.Elem().Set(coerce(out, rv.Type().Elem()))
+		return ptr.Interface()
 	case reflect.Map:
-		if rv.Type().Key().Kind() != reflect.String {
+		if rv.IsNil() {
 			return v
+		}
+		if rv.Type().Key().Kind() != reflect.String {
+			return redactEncoded(v, seen)
 		}
 		vst := visit{typ: rv.Type(), ptr: rv.Pointer()}
 		if seen[vst] {
-			return v
+			return nil
 		}
 		seen[vst] = true
 		defer delete(seen, vst)
@@ -143,37 +169,56 @@ func redact(v any, seen map[visit]bool) any {
 			if iter.Value().IsValid() && iter.Value().CanInterface() {
 				val = redact(iter.Value().Interface(), seen)
 			}
-			out.SetMapIndex(iter.Key(), coerce(val, iter.Value(), rv.Type().Elem(), seen))
+			out.SetMapIndex(iter.Key(), coerce(val, rv.Type().Elem()))
 		}
 		return out.Interface()
 	case reflect.Slice, reflect.Array:
-		if rv.Kind() == reflect.Slice && rv.IsNil() {
-			return v
+		if rv.Kind() == reflect.Slice {
+			if rv.IsNil() {
+				return v
+			}
+			vst := visit{typ: rv.Type(), ptr: rv.Pointer(), len: rv.Len()}
+			if seen[vst] {
+				return nil
+			}
+			seen[vst] = true
+			defer delete(seen, vst)
 		}
-		vst := visit{typ: rv.Type(), ptr: rv.Pointer()}
+		var out reflect.Value
 		if rv.Kind() == reflect.Array {
-			vst.ptr = 0 // arrays are values; identity is not useful here
+			out = reflect.New(rv.Type()).Elem()
+		} else {
+			out = reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		}
-		if seen[vst] {
-			return v
-		}
-		seen[vst] = true
-		defer delete(seen, vst)
-		out := reflect.MakeSlice(reflect.SliceOf(rv.Type().Elem()), rv.Len(), rv.Len())
 		for i := 0; i < rv.Len(); i++ {
 			var val any
 			if rv.Index(i).CanInterface() {
 				val = redact(rv.Index(i).Interface(), seen)
 			}
-			out.Index(i).Set(coerce(val, rv.Index(i), rv.Type().Elem(), seen))
-		}
-		if rv.Kind() == reflect.Array {
-			return out.Interface()
+			out.Index(i).Set(coerce(val, rv.Type().Elem()))
 		}
 		return out.Interface()
+	case reflect.Struct:
+		return redactEncoded(v, seen)
+	case reflect.String:
+		return reflect.ValueOf(RedactString(rv.String())).Convert(rv.Type()).Interface()
 	default:
 		return v
 	}
+}
+
+func redactEncoded(v any, seen map[visit]bool) any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var payload any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return nil
+	}
+	return redact(payload, seen)
 }
 
 // markerOrZero inserts the redaction marker when the map value type can hold a
@@ -189,23 +234,18 @@ func markerOrZero(elem reflect.Type) reflect.Value {
 	return reflect.Zero(elem)
 }
 
-// coerce converts a redacted value back to the container's element type when
-// possible; otherwise it preserves the original element rather than panicking
-// on a type mismatch (e.g. a numeric map whose value contains a phone number).
-func coerce(redacted any, original reflect.Value, elem reflect.Type, _ map[visit]bool) reflect.Value {
-	if !original.IsValid() {
-		return reflect.Zero(elem)
-	}
+// coerce restores the container's element type or clears an incompatible field.
+func coerce(redacted any, elem reflect.Type) reflect.Value {
 	if redacted != nil {
 		rv := reflect.ValueOf(redacted)
 		if rv.Type().AssignableTo(elem) {
 			return rv
 		}
-		if rv.Type().ConvertibleTo(elem) {
+		if rv.CanConvert(elem) {
 			return rv.Convert(elem)
 		}
 	}
-	return original
+	return reflect.Zero(elem)
 }
 
 func redactStringMap(in map[string]any, seen map[visit]bool) map[string]any {
@@ -214,7 +254,7 @@ func redactStringMap(in map[string]any, seen map[visit]bool) map[string]any {
 	}
 	vst := visit{typ: reflect.TypeOf(in), ptr: reflect.ValueOf(in).Pointer()}
 	if seen[vst] {
-		return in
+		return nil
 	}
 	seen[vst] = true
 	defer delete(seen, vst)
@@ -237,17 +277,16 @@ func RedactMap(in map[string]any) map[string]any {
 // RedactJSON parses raw JSON, redacts sensitive keys/patterns recursively, and returns compacted JSON.
 // If raw is not a JSON object/array, it falls back to RedactString.
 func RedactJSON(raw []byte) []byte {
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err == nil {
-		redacted := RedactMap(obj)
-		b, _ := json.Marshal(redacted)
-		return b
-	}
-	var arr []any
-	if err := json.Unmarshal(raw, &arr); err == nil {
-		redacted := RedactValue(arr)
-		b, _ := json.Marshal(redacted)
-		return b
+	if json.Valid(raw) {
+		var payload any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&payload); err == nil {
+			b, err := json.Marshal(RedactValue(payload))
+			if err == nil {
+				return b
+			}
+		}
 	}
 	return []byte(RedactString(string(raw)))
 }

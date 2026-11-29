@@ -47,13 +47,14 @@ func TestODPCDPA2019Workflows(t *testing.T) {
 	// 2. Section 48-49: Cross-border transfer rules
 	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
 		TenantID: "gck", DestinationCountry: "US", RecipientName: "Cloud Analytics",
-		SensitiveData: true, Mechanism: store.MechanismSCC, // missing DPIA
+		SensitiveData: true, Mechanism: store.MechanismSCC,
 	}); !errors.Is(err, ErrCrossBorderTransferBlocked) {
-		t.Fatalf("expected ErrCrossBorderTransferBlocked without DPIA, got %v", err)
+		t.Fatalf("expected ErrCrossBorderTransferBlocked without consent and safeguards, got %v", err)
 	}
 	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
 		TenantID: "gck", DestinationCountry: "DE", RecipientName: "EU Lab",
 		SensitiveData: true, Mechanism: store.MechanismExplicitConsent, ConsentID: c.ID,
+		SubjectID: c.SubjectID, SafeguardsReference: "confirmed-safeguards-1",
 	}); err != nil {
 		t.Fatalf("expected consent-backed transfer to succeed, got %v", err)
 	}

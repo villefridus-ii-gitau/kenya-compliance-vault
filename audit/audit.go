@@ -61,6 +61,9 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if ev.Outcome == "" {
 		ev.Outcome = "success"
 	}
@@ -110,8 +113,10 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 
 // RecordBestEffort reports an audit failure for a mutation that has already committed.
 func (l *Logger) RecordBestEffort(ctx context.Context, ev Event) {
-	if _, err := l.Record(ctx, ev); err != nil {
-		slog.ErrorContext(ctx, "compliance audit write failed", "action", ev.Action)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := l.Record(writeCtx, ev); err != nil {
+		slog.ErrorContext(writeCtx, "compliance audit write failed", "action", ev.Action)
 	}
 }
 
@@ -138,6 +143,8 @@ func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerifi
 			return nil
 		}
 		switch {
+		case e.TenantID != tenantID:
+			res.Reason = fmt.Sprintf("tenant mismatch at seq %d", e.Sequence)
 		case e.Sequence != expectedSeq:
 			res.Reason = fmt.Sprintf("expected sequence %d, got %d (possible deletion/reordering)", expectedSeq, e.Sequence)
 		case e.PrevHash != expectedPrev:

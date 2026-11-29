@@ -10,11 +10,10 @@ import (
 	"os"
 	"path/filepath"
 
+	cv "github.com/mwangigitau/kenya-compliance-vault"
 	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
 	"github.com/mwangigitau/kenya-compliance-vault/store"
 	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func main() {
@@ -28,12 +27,17 @@ func main() {
 	primaryDB := filepath.Join(tmpDir, "compliance_vault.db")
 	auditDB := filepath.Join(tmpDir, "audit_worm.db")
 
-	v, err := sdk.NewVault(sdk.Config{
-		Dialect:        sdk.DialectSQLite,
+	key, err := cv.GenerateAESKey()
+	if err != nil {
+		log.Fatal(err)
+	}
+	v, err := cv.NewContext(ctx, cv.Config{
+		Dialect:        cv.DialectSQLite,
 		DSN:            primaryDB,
-		AuditDBDialect: sdk.DialectSQLite,
+		AuditDBDialect: cv.DialectSQLite,
 		AuditDBDSN:     auditDB,
 		BlobDir:        filepath.Join(tmpDir, "blobs"),
+		EncryptionKey:  key,
 		AutoMigrate:    true,
 	})
 	if err != nil {
@@ -55,8 +59,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	verBefore, _ := v.Audit.VerifyChain(ctx, "gck-sep")
-	fmt.Printf("2. Audit chain before tamper: valid=%v entries=%d head=%s\n", verBefore.Valid, verBefore.EntryCount, verBefore.HeadHash[:12])
+	verBefore, err := v.Audit.VerifyChain(ctx, "gck-sep")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !verBefore.Valid {
+		log.Fatal(verBefore.Reason)
+	}
+	fmt.Printf("2. Audit chain before tamper: valid=%v entries=%d head=%.12s\n", verBefore.Valid, verBefore.EntryCount, verBefore.HeadHash)
 
 	// Simulate an attacker executing raw SQL UPDATE on the separate audit DB.
 	split := v.Store.(*store.SplitStore)
@@ -66,7 +76,13 @@ func main() {
 		log.Fatal(err)
 	}
 
-	verAfter, _ := v.Audit.VerifyChain(ctx, "gck-sep")
+	verAfter, err := v.Audit.VerifyChain(ctx, "gck-sep")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if verAfter.Valid {
+		log.Fatal("expected audit verification to detect the modified entry")
+	}
 	fmt.Printf("3. Audit chain after SQL tamper: valid=%v brokenAtSeq=%d reason=%s\n",
 		verAfter.Valid, verAfter.BrokenAtSequence, verAfter.Reason)
 }

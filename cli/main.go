@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -78,11 +80,13 @@ func main() {
 		dialect := fs.String("db-dialect", "sqlite", "Database dialect (sqlite, postgres, mysql, memory)")
 		dsn := fs.String("db-dsn", "", "Database DSN")
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
+		schema := fs.String("db-schema", "", "Optional SQL schema")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
 		tenantID := validateTenant(*tenant)
-		v := openVault(*dialect, *dsn, *prefix, "", "", false, false)
+		must(checkCLITarget(*dialect, *dsn))
+		v := openVault(*dialect, *dsn, *prefix, *schema, "", false, false)
 		defer v.Close()
 		rep, err := v.Readiness.Check(context.Background(), tenantID)
 		must(err)
@@ -96,11 +100,13 @@ func main() {
 		dialect := fs.String("db-dialect", "sqlite", "Database dialect")
 		dsn := fs.String("db-dsn", "", "Database DSN")
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
+		schema := fs.String("db-schema", "", "Optional SQL schema")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
 		tenantID := validateTenant(*tenant)
-		v := openVault(*dialect, *dsn, *prefix, "", "", false, false)
+		must(checkCLITarget(*dialect, *dsn))
+		v := openVault(*dialect, *dsn, *prefix, *schema, "", false, false)
 		defer v.Close()
 		ver, err := v.Audit.VerifyChain(context.Background(), tenantID)
 		must(err)
@@ -114,6 +120,7 @@ func main() {
 		dialect := fs.String("db-dialect", "sqlite", "Database dialect")
 		dsn := fs.String("db-dsn", "", "Database DSN")
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
+		schema := fs.String("db-schema", "", "Optional SQL schema")
 		blobDir := fs.String("blob-dir", ".vault-blobs", "Encrypted blob directory")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		envID := fs.String("envelope", "", "Envelope ID")
@@ -126,7 +133,7 @@ func main() {
 		if databaseDSN(*dsn) == "" || strings.TrimSpace(*blobDir) == "" {
 			must(fmt.Errorf("verify-seal requires --db-dsn or KCV_DB_DSN and a --blob-dir"))
 		}
-		v := openVault(*dialect, *dsn, *prefix, "", *blobDir, false, true)
+		v := openVault(*dialect, *dsn, *prefix, *schema, *blobDir, false, true)
 		defer v.Close()
 		ver, err := v.ESign.VerifySeal(context.Background(), tenantID, *envID)
 		must(err)
@@ -140,6 +147,7 @@ func main() {
 		dialect := fs.String("db-dialect", "sqlite", "Database dialect (sqlite, postgres, mysql, memory)")
 		dsn := fs.String("db-dsn", "", "Database DSN (empty uses memory)")
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
+		schema := fs.String("db-schema", "", "Optional SQL schema")
 		blobDir := fs.String("blob-dir", "", "Optional blob directory")
 		baseURL := fs.String("base-url", "", "Optional running server URL (runs in-process if omitted)")
 		tenant := fs.String("tenant", "cli-verify", "Tenant ID")
@@ -147,7 +155,7 @@ func main() {
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
 		tenantID := validateTenant(*tenant)
-		v := openVault(*dialect, *dsn, *prefix, "", *blobDir, true, false)
+		v := openVault(*dialect, *dsn, *prefix, *schema, *blobDir, true, false)
 		defer v.Close()
 		srv := api.NewServer(v)
 		runner := verify.NewRunner(verify.Options{
@@ -172,6 +180,7 @@ func main() {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		addr := fs.String("addr", "127.0.0.1:8090", "HTTP listen address")
+		allowRemote := fs.Bool("allow-remote", false, "Permit a non-loopback listener behind an authenticated gateway")
 		dialect := fs.String("db-dialect", "sqlite", "Database dialect (sqlite, postgres, mysql, memory)")
 		dsn := fs.String("db-dsn", "", "Database DSN (empty uses in-memory store)")
 		prefix := fs.String("table-prefix", "kcv_", "Table prefix")
@@ -183,7 +192,7 @@ func main() {
 		if strings.TrimSpace(*addr) == "" {
 			must(fmt.Errorf("--addr must not be empty"))
 		}
-		serve(*addr, *dialect, *dsn, *prefix, *schema, *blobDir, *autoMigrate)
+		serve(*addr, *dialect, *dsn, *prefix, *schema, *blobDir, *autoMigrate, *allowRemote)
 
 	default:
 		printUsage()
@@ -215,6 +224,17 @@ func databaseDSN(flagValue string) string {
 	return os.Getenv("KCV_DB_DSN")
 }
 
+func checkCLITarget(dialect, dsn string) error {
+	_, memory, err := resolveCLIDialect(dialect)
+	if err != nil {
+		return err
+	}
+	if !memory && strings.TrimSpace(databaseDSN(dsn)) == "" {
+		return fmt.Errorf("--db-dsn or KCV_DB_DSN is required (use --db-dialect memory for an empty test vault)")
+	}
+	return nil
+}
+
 func vaultConfig(dialect, dsn, prefix, schema, blobDir string, autoMigrate bool) (vault.Config, error) {
 	cfg := vault.Config{
 		TablePrefix: prefix,
@@ -229,6 +249,9 @@ func vaultConfig(dialect, dsn, prefix, schema, blobDir string, autoMigrate bool)
 	dsn = databaseDSN(dsn)
 	if memory && dsn != "" {
 		return cfg, fmt.Errorf("--db-dsn or KCV_DB_DSN conflicts with --db-dialect memory")
+	}
+	if (resolved == sqlstore.DialectPostgres || resolved == sqlstore.DialectMySQL) && strings.TrimSpace(dsn) == "" {
+		return cfg, fmt.Errorf("--db-dsn or KCV_DB_DSN is required with --db-dialect %s", resolved)
 	}
 	if !memory {
 		cfg.Dialect = resolved
@@ -273,10 +296,10 @@ func openVault(dialect, dsn, prefix, schema, blobDir string, autoMigrate, requir
 	return v
 }
 
-func serve(addr, dialect, dsn, prefix, schema, blobDir string, autoMigrate bool) {
+func serve(addr, dialect, dsn, prefix, schema, blobDir string, autoMigrate, allowRemote bool) {
 	cfg, err := vaultConfig(dialect, dsn, prefix, schema, blobDir, autoMigrate)
 	must(err)
-	if cfg.DSN != "" && cfg.DSN != ":memory:" {
+	if hasPersistentDatabase(cfg) {
 		if cfg.BlobDir == "" {
 			must(fmt.Errorf("--blob-dir is required with a persistent database"))
 		}
@@ -292,11 +315,26 @@ func serve(addr, dialect, dsn, prefix, schema, blobDir string, autoMigrate bool)
 	v, err := vault.NewContext(startup, cfg)
 	cancel()
 	must(err)
-	err = serveHTTP(ctx, addr, v)
+	err = serveHTTP(ctx, addr, v, allowRemote)
 	must(errors.Join(err, v.Close()))
 }
 
-func serveHTTP(ctx context.Context, addr string, v *vault.ComplianceVault) error {
+func hasPersistentDatabase(cfg vault.Config) bool {
+	if cfg.DSN == "" {
+		return false
+	}
+	if cfg.Dialect != sqlstore.DialectSQLite {
+		return true
+	}
+	path, query, _ := strings.Cut(cfg.DSN, "?")
+	if path == ":memory:" || path == "file::memory:" {
+		return false
+	}
+	options, _ := url.ParseQuery(query)
+	return !strings.HasPrefix(path, "file:") || !slices.Contains(options["mode"], "memory")
+}
+
+func serveHTTP(ctx context.Context, addr string, v *vault.ComplianceVault, allowRemote bool) error {
 	srv := &http.Server{
 		Handler:           api.NewServer(v),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -308,6 +346,10 @@ func serveHTTP(ctx context.Context, addr string, v *vault.ComplianceVault) error
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
+	}
+	if !allowRemote && !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = listener.Close()
+		return fmt.Errorf("non-loopback listeners require --allow-remote and an authenticated gateway")
 	}
 	fmt.Printf("kenya-compliance-vault listening on http://%s (store=%s)\n", listener.Addr(), v.Store.DriverInfo())
 	done := make(chan error, 1)

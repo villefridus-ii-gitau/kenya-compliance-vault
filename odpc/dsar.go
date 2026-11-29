@@ -42,8 +42,8 @@ func NewDSARService(st store.Store, aud *audit.Logger) *DSARService {
 	return &DSARService{store: st, audit: aud}
 }
 
-// Submit registers a new DSAR and sets its statutory SLA deadline (7 days for access/objection,
-// 14 days for rectification/erasure/restriction/portability under ODPC General Regulations).
+// Submit registers a DSAR and sets its fulfillment deadline under regulations 7–12
+// of the Data Protection (General) Regulations, 2021.
 func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store.DSARRequest, error) {
 	if strings.TrimSpace(req.SubjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
@@ -58,10 +58,12 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 
 	slaDays := 14
 	switch req.RightType {
-	case store.RightAccess, store.RightObjection:
+	case store.RightAccess:
 		slaDays = 7
-	case store.RightRectification, store.RightErasure, store.RightRestriction, store.RightPortability:
+	case store.RightObjection, store.RightRectification, store.RightErasure, store.RightRestriction:
 		slaDays = 14
+	case store.RightPortability:
+		slaDays = 30
 	default:
 		return nil, fmt.Errorf("unsupported DSAR right_type %q", req.RightType)
 	}
@@ -75,7 +77,7 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 		Status:      store.DSARReceived,
 		Details:     req.Details,
 		SubmittedAt: now,
-		DueAt:       now.Add(time.Duration(slaDays) * 24 * time.Hour),
+		DueAt:       now.AddDate(0, 0, slaDays),
 	}
 	if err := s.store.SaveDSAR(ctx, rec); err != nil {
 		return nil, err
@@ -145,17 +147,21 @@ func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID 
 }
 
 // BuildPortabilityExport generates a structured, machine-readable JSON data
-// portability package for subjectID (Kenya DPA §26 / General Regulations).
+// portability package for subjectID (Kenya DPA §38 / General Regulations).
 func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subjectID string) (map[string]any, error) {
-	consents, err := s.store.ListConsents(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	if strings.TrimSpace(subjectID) == "" {
+		return nil, fmt.Errorf("subject_id is required")
+	}
+	filter := store.Filter{TenantID: tenantID, ExactTenant: true, SubjectID: subjectID}
+	consents, err := s.store.ListConsents(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := s.store.ListDocuments(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	docs, err := s.store.ListDocuments(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
-	dsars, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID, SubjectID: subjectID})
+	dsars, err := s.store.ListDSARs(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +178,7 @@ func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subj
 
 // ListOverdue returns open DSARs whose statutory DueAt deadline has passed as of now.
 func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time.Time) ([]*store.DSARRequest, error) {
-	all, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID})
+	all, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return nil, err
 	}

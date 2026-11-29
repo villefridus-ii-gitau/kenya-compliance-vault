@@ -4,7 +4,7 @@ This is the complete guide to signing a document with this library. It assumes
 you have read [Getting started](getting-started.md) and have a vault `v` and a
 `ctx`.
 
-## Native vs external SignuDoc — decide first
+## Signing workflows
 
 | | Native engine (`v.ESign`) | External SignuDoc adapter (`v.SignuDoc`) |
 |---|---|---|
@@ -13,30 +13,31 @@ you have read [Getting started](getting-started.md) and have a vault `v` and a
 | Who holds signing tokens? | This library (hashes only) | SignuDoc |
 | Signing link and page | You build/host it | SignuDoc provides its own workflow |
 | Status updates | Direct `Sign` calls | Signed webhooks from SignuDoc |
-| KICA §83P seal | Ed25519 seal created here | Sealing is SignuDoc's responsibility |
+| Integrity evidence | Ed25519 seal over the document and signing record | SignuDoc's signed PDF and audit certificate |
 | Recommended when | You want self-hosted signing with no extra service | You already operate SignuDoc and need its workflow |
 
-**This library does not start a SignuDoc server.** If you do not have one, use
-the native engine. Leave `SignuDoc` config unset; incoming webhooks are then
-rejected with `ErrWebhookNotConfigured`.
+Native signing runs inside the vault. Dispatch and webhooks use the separately
+configured SignuDoc instance.
 
 ---
 
-## Statutory rules enforced
+## Legal scope and signing evidence
 
 - **KICA §83B — excluded documents.** Wills/codicils, negotiable instruments
   (cheques, promissory notes, bills of exchange) and documents of title cannot
   be e-signed. `CreateEnvelope` and `SendToSignuDoc` reject them with
   `ErrKICAExcludedDocument`. Spellings are canonicalized, so `"Will Codicil"`,
   `"WILL-CODICIL"`, `"Title Deed"` and `"Last Will and Testament"` are all
-  blocked. The full exclusion set is:
+  blocked. Built-in exclusions include
   `will_codicil`, `will`, `codicil`, `last_will`, `will_and_codicil`,
   `negotiable_instrument`, `negotiable`, `promissory_note`, `bill_of_exchange`,
-  `bill`, `cheque`, `cheques`, `document_of_title`, `title_deed`, `title_deeds`,
+  `bills_of_exchange`, `cheque`, `cheques`, `document_of_title`, `title_deed`, `title_deeds`,
   `land_title`, `title`.
-- **KICA §83P — advanced electronic signature.** Each signer is identified;
-  signing requires a one-time token (and optionally a verification code); the
-  completed record is sealed with Ed25519 so later changes are detectable.
+- The host establishes signer identity and controls delivery of token and
+  verification challenges. The service's Ed25519 key seals the signing record
+  so later changes are detectable. Assess suitability for the document and
+  collect evidence of signer control under the applicable rules.
+  [KICA sections 83B and 83O–83P](https://new.kenyalaw.org/akn/ke/act/1998/2/eng%402017-05-04/source)
 
 ---
 
@@ -99,7 +100,8 @@ Validation performed for you:
 - Field types must be valid (`signature`, `initials`, `date`, `text`, `number`,
   `checkbox`, `dropdown`, `radio`); aliases like `sig` work.
 - Every field must reference a known signer ID.
-- Negative `expires_days` is rejected.
+- An explicit `expires_days` is measured from creation. If omitted, sending
+  the draft sets a seven-day expiry.
 
 HTTP equivalent:
 
@@ -132,7 +134,7 @@ Response `200`:
 ```json
 {
   "envelope": {"id": "env_x", "status": "sent", "...": "..."},
-  "signer_tokens": {"patient": "96-char-hex-token", "nurse": "another-token"}
+  "signer_tokens": {"patient": "<48-character hex token>", "nurse": "<another token>"}
 }
 ```
 
@@ -161,9 +163,9 @@ That page should:
 3. Render required fields for that signer.
 4. Submit the signature to your backend, which calls the sign endpoint below.
 
-For `otp`/`pin`/`biometric` verification methods, collect a
-`verification_code` through a channel you control — the library does not send
-it.
+For `otp`, `pin` and `biometric`, collect proof through a channel you
+control and pass it as `verification_code`. Configure `cv.Config.VerifySigner`
+to validate that proof for the tenant, envelope, signer and method.
 
 ### Step 5 — The recipient signs
 
@@ -188,28 +190,30 @@ HTTP:
 ```http
 POST /v1/envelopes/env_x/sign
 {"tenant_id":"gck","signer_id":"patient","token":"<token>",
- "signature_text":"Jane Wanjiku","field_values":{"ack":true},
- "ip_address":"203.0.113.4","user_agent":"Mozilla/5.0"}
+ "signature_text":"Jane Wanjiku","field_values":{"ack":true}}
 ```
 
 What the engine checks, in order:
-1. Envelope exists and is not completed/declined/voided.
-2. Not expired (`expires_at`); if expired, status becomes `expired`.
+1. The native envelope is sent or in progress.
+2. The envelope deadline is still in the future.
 3. Signer belongs to the envelope.
 4. Token matches the stored hash (constant-time comparison).
 5. Signer has not already signed.
 6. Sequential order: the signer must be `active` or `viewed`.
-7. `verification_code` present when required.
-8. Required fields assigned to this signer are filled. A signature-type field
-   can be filled from `signature_text`; a date field is filled automatically.
+7. Required fields assigned to the signer are filled. Use `signature_text`
+   for a signature field or pass its value in `field_values`. Date fields
+   can be filled automatically. The signer supplies signature and initials.
+8. The application verifier accepts the proof for OTP, PIN or biometric
+   methods. HTTP records the connected peer address and User-Agent header.
 
 On success the signer's status becomes `signed`, `signed_at`/`verified_at` are
 recorded, and a `signature_hash` is computed. If all signers are done the
 envelope becomes `completed`, `completed_at` is set and the seal is built;
 otherwise the next pending signer in order becomes `active`.
 
-Status codes: `200` success, `401` invalid token, `422` other rule violation
-(out of order, missing verification code, required field, already signed).
+HTTP returns `200` on success, `401` for a rejected token or proof,
+`409` for a concurrent write, `422` for workflow errors such as a missing
+required field, and `503` when the required verifier is unavailable.
 
 ### Step 6 — Decline or let it expire
 
@@ -225,7 +229,7 @@ reject further signing.
 
 ```go
 ver, err := v.ESign.VerifySeal(ctx, "gck", env.ID)
-// ver.DocumentMatch, ver.TranscriptMatch, ver.SignatureValid, ver.KICACompliant, ver.Valid
+// Check ver.Valid for the result of document, transcript and signature verification.
 cert, err := v.ESign.GetCertificate(ctx, "gck", env.ID)
 ```
 
@@ -235,11 +239,11 @@ GET /v1/envelopes/env_x/certificate?tenant_id=gck
 ```
 
 The seal contains the algorithm (`Ed25519-SHA256`), key ID, base64 public key,
-document hash, transcript hash, signature, sealed-at time and
-`kica_compliant: true`. `VerifySeal` re-reads the encrypted blob, recomputes the
-transcript, and verifies the signature with the engine's public key. It returns
-`valid: false` with a `reason` if the document or signer record changed after
-sealing.
+document hash, transcript hash, signature and sealed-at time. `VerifySeal`
+re-reads the encrypted blob, recomputes the transcript, and verifies the
+signature with the engine's public key. The legacy `kica_compliant` field is
+false in new seals and verification responses. Consumers should use `valid`
+for cryptographic integrity and assess legal suitability in the host workflow.
 
 ### Status reference
 
@@ -312,22 +316,23 @@ HTTP error messages.
 
 ---
 
-## External SignuDoc adapter (only if you have a SignuDoc server)
+## External SignuDoc adapter
 
 ### Configure
 
 ```go
 sd := &esign.SignuDocConfig{
-    BaseURL:       "https://sign.hospital.co.ke", // absolute http(s) URL
+    BaseURL:       "https://sign.hospital.co.ke",
     APIKey:        "sdk_live_...",                 // Bearer token
-    WebhookSecret: "whsec_...",                     // required to accept webhooks
+    WebhookSecret: webhookSecret,                  // whsec_ from SignuDoc
     Timeout:       15 * time.Second,                // default if zero
 }
 v, err := cv.New(cv.Config{AutoMigrate: true, SignuDoc: sd})
 ```
 
-A relative/malformed `BaseURL` is rejected when dispatching. Without
-`WebhookSecret`, every webhook is refused (fail-closed).
+Configure an HTTPS URL and store the API key and webhook secret securely.
+Local development can use a loopback HTTP URL. The webhook returns `503`
+until its secret is configured.
 
 ### Dispatch
 
@@ -336,11 +341,18 @@ env, err := v.SignuDoc.SendToSignuDoc(ctx, "gck", doc, pdfBytes,
     "Care Consent", "consent_form", signers, fields, "admin")
 ```
 
-The client POSTs multipart data to `{BaseURL}/api/v1/envelopes` with
-`Authorization: Bearer <APIKey>` and an `Idempotency-Key`. The response body may
-contain `id` or `envelope_id`; if neither is present a local `sd_...` ID is
-generated. A local envelope is saved with `external_provider: "signudoc"` and
-that external ID. Responses larger than 1 MiB are rejected.
+Confirm the provider's permitted-use requirements before calling
+`SendToSignuDoc`. Give each signer a signature field and supply the page and
+fractional coordinates. Signer IDs become SignuDoc references and the `otp`
+method uses SignuDoc email verification.
+
+The client sends multipart `file` and `data` parts to
+`{BaseURL}/api/v1/envelopes` and requests immediate sending. A successful
+response must contain an external envelope ID. The adapter persists that
+mapping after dispatch. If dispatch yields an uncertain result, reconcile
+the envelope in SignuDoc before starting a new request. Each call generates
+its own idempotency key. Check the provider's multipart limits for your
+deployment. [SignuDoc API guide](https://github.com/NYLLON-SOFTWARE/SignuDoc/blob/main/docs/api.md#a-first-envelope-in-one-call)
 
 ### Receive webhooks
 
@@ -348,24 +360,34 @@ Point SignuDoc at:
 
 ```
 POST /v1/webhooks/signudoc
-X-SignuDoc-Signature: sha256=<hex hmac>
+Webhook-Id: <delivery ID>
+Webhook-Timestamp: <Unix seconds>
+Webhook-Signature: v1,<base64 HMAC>
 ```
 
-`X-Webhook-Signature` is also accepted. Raw hex and the `sha256=`,
-`SHA256=` and `sha256:` prefixes are supported. Supported events:
+The verifier checks the ID and timestamp with the raw body, and accepts
+deliveries within five minutes of the server clock. The provider's
+`webhook.test` receives `204`. [SignuDoc webhook protocol](https://github.com/NYLLON-SOFTWARE/SignuDoc/blob/main/docs/api.md#webhooks)
 
 | Event | Effect on local envelope |
 |---|---|
-| `envelope.viewed` | `sent` → `in_progress` |
+| `envelope.sent` | Confirms the recorded sent state |
+| `signer.viewed` | `sent` → `in_progress` |
 | `signer.signed` | Marks the named signer `signed`, sets `signed_at` |
-| `envelope.completed` | Sets `completed`, `completed_at` |
+| `envelope.completed` | Sets `completed`, records `completed_at`, and reflects the signed signer snapshot |
 | `envelope.declined` | Sets `declined` |
+| `envelope.voided` | Sets `voided` |
+| `envelope.expired` | Sets `expired` |
 
-Unknown events, unknown signers, bad signatures and missing envelope IDs are
-rejected. Every accepted webhook is written to the audit chain.
+Repeated events that have already been applied leave the state at its
+recorded revision. State changes attempt to append an audit entry. A
+legacy custom provider can use a secret without the `whsec_` prefix and
+send a hex raw-body HMAC via `X-SignuDoc-Signature` or `X-Webhook-Signature`.
 
-HTTP responses: `200` accepted, `401` bad signature, `422` malformed/unknown
-event, `503` webhook secret not configured, `405` wrong method.
+HTTP returns an envelope ID and status on `200`. Errors include `401` for
+invalid signatures, `409` for a concurrent update or ambiguous envelope ID,
+`422` for a malformed event or missing mapping, and `503` for an
+unconfigured secret.
 
 ---
 
@@ -379,7 +401,7 @@ event, `503` webhook secret not configured, `405` wrong method.
 | `POST` | `/v1/envelopes/{id}/send` | Issue tokens and activate signers |
 | `POST` | `/v1/envelopes/{id}/sign` | Submit a signature |
 | `POST` | `/v1/envelopes/{id}/decline` | Decline |
-| `GET` | `/v1/envelopes/{id}/certificate` | KICA §83P completion certificate |
+| `GET` | `/v1/envelopes/{id}/certificate` | Envelope evidence and seal verification result |
 | `GET` | `/v1/envelopes/{id}/verify` | Re-verify the seal |
 | `POST` | `/v1/webhooks/signudoc` | Ingest signed SignuDoc webhook |
 
