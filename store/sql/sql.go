@@ -107,8 +107,17 @@ type Options struct {
 }
 
 // Store implements store.Store over a standard *database/sql.DB.
+// dbRunner is implemented by both *sql.DB and *sql.Tx, allowing a Store clone
+// to run inside a transaction for transactional outbox writes.
+type dbRunner interface {
+	ExecContext(context.Context, string, ...any) (stdsql.Result, error)
+	QueryContext(context.Context, string, ...any) (*stdsql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *stdsql.Row
+}
+
 type Store struct {
-	db     *stdsql.DB
+	db     dbRunner
+	rawDB  *stdsql.DB
 	opts   Options
 	ownsDB bool
 }
@@ -147,7 +156,7 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, opts: cleanOpts, ownsDB: false}, nil
+	return &Store{db: db, rawDB: db, opts: cleanOpts, ownsDB: false}, nil
 }
 
 // Open opens a dedicated compliance database connection and pings it.
@@ -195,19 +204,49 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 		_ = db.Close()
 		return nil, fmt.Errorf("connecting to %s db: %w", cleanOpts.Dialect, err)
 	}
-	return &Store{db: db, opts: cleanOpts, ownsDB: true}, nil
+	return &Store{db: db, rawDB: db, opts: cleanOpts, ownsDB: true}, nil
 }
 
 // DB exposes the underlying *sql.DB (useful when running inspection queries).
-func (s *Store) DB() *stdsql.DB { return s.db }
+// It is nil for a transactional Store clone.
+func (s *Store) DB() *stdsql.DB { return s.rawDB }
+
+// InTx runs fn against a clone of this Store bound to one database transaction.
+// The commit is aborted on error or panic. Nested transactions are rejected.
+func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) (err error) {
+	if s.rawDB == nil {
+		return errors.New("cannot start a transaction from a transactional store")
+	}
+	tx, err := s.rawDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return
+		}
+		err = tx.Commit()
+	}()
+	clone := *s
+	clone.db = tx
+	clone.rawDB = nil
+	clone.ownsDB = false
+	err = fn(&clone)
+	return err
+}
 
 func (s *Store) DriverInfo() string {
 	return fmt.Sprintf("sql:%s(prefix=%s,shared=%v)", s.opts.Dialect, s.opts.TablePrefix, !s.ownsDB)
 }
 
 func (s *Store) Close() error {
-	if s.ownsDB && s.db != nil {
-		return s.db.Close()
+	if s.ownsDB && s.rawDB != nil {
+		return s.rawDB.Close()
 	}
 	return nil
 }
@@ -308,6 +347,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 			s.table("licenses"), idCol, strCol, strCol, strCol, bodyCol),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, seq BIGINT NOT NULL, tenant_id %s, payload %s NOT NULL)`,
 			s.table("audit_log"), idCol, auditTenantType, bodyCol),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, tenant_id %s, kind %s, idempotency_key %s, payload %s NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 8, status %s NOT NULL, next_attempt_at %s NOT NULL, locked_until %s, last_error %s, created_at %s NOT NULL)`,
+			s.table("outbox"), idCol, strCol, strCol, strCol, bodyCol, strCol, strCol, strCol, strCol, strCol),
 	}
 
 	for _, ddl := range ddls {
@@ -319,6 +360,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.createIndex(ctx, "audit_log", "audit_tenant_seq", "tenant_id, seq", true); err != nil {
+		return err
+	}
+	if err := s.createIndex(ctx, "outbox", "outbox_idem", "tenant_id, idempotency_key", true); err != nil {
+		return err
+	}
+	if err := s.createIndex(ctx, "outbox", "outbox_claim", "status, next_attempt_at", false); err != nil {
 		return err
 	}
 	for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses"} {
