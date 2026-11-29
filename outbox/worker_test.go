@@ -3,6 +3,8 @@ package outbox
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +13,13 @@ import (
 )
 
 type fakeOutbox struct {
-	jobs       map[string]*store.OutboxJob
-	enqueued   int
-	reaped     int
-	claimCalls int
+	jobs        map[string]*store.OutboxJob
+	enqueued    int
+	reaped      int
+	claimCalls  int
+	claimErr    error
+	reapErr     error
+	completeErr error
 }
 
 func newFakeOutbox() *fakeOutbox { return &fakeOutbox{jobs: make(map[string]*store.OutboxJob)} }
@@ -28,6 +33,9 @@ func (f *fakeOutbox) EnqueueOutbox(_ context.Context, job *store.OutboxJob) erro
 
 func (f *fakeOutbox) ClaimOutbox(_ context.Context, _ string, now time.Time, _ time.Duration, limit int) ([]*store.OutboxJob, error) {
 	f.claimCalls++
+	if f.claimErr != nil {
+		return nil, f.claimErr
+	}
 	claimed := make([]*store.OutboxJob, 0)
 	for _, job := range f.jobs {
 		if job.Status == store.OutboxPending && !job.NextAttemptAt.After(now) && len(claimed) < limit {
@@ -39,6 +47,9 @@ func (f *fakeOutbox) ClaimOutbox(_ context.Context, _ string, now time.Time, _ t
 }
 
 func (f *fakeOutbox) CompleteOutbox(_ context.Context, id string) error {
+	if f.completeErr != nil {
+		return f.completeErr
+	}
 	if job := f.jobs[id]; job != nil {
 		job.Status = store.OutboxDone
 	}
@@ -57,6 +68,9 @@ func (f *fakeOutbox) FailOutbox(_ context.Context, id string, status store.Outbo
 
 func (f *fakeOutbox) ReapOutbox(_ context.Context, _ time.Time) (int, error) {
 	f.reaped++
+	if f.reapErr != nil {
+		return 0, f.reapErr
+	}
 	return 0, nil
 }
 
@@ -167,6 +181,59 @@ func TestRegisterRejectsInvalidAndDuplicate(t *testing.T) {
 	}
 	if err := w.Register("kind", handler); !errors.Is(err, ErrDuplicateRegistration) {
 		t.Fatalf("expected duplicate error, got %v", err)
+	}
+}
+
+func TestSetLeaseAndLoggerAreAccepted(t *testing.T) {
+	w := New(newFakeOutbox())
+	w.SetLease(0) // ignored
+	w.SetLease(2 * time.Second)
+	w.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if w.lease != 2*time.Second {
+		t.Fatalf("lease not applied: %s", w.lease)
+	}
+}
+
+func TestRunProcessesJobsUntilCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st := newFakeOutbox()
+	_ = st.EnqueueOutbox(ctx, testJob())
+	w := New(st)
+	processed := make(chan struct{}, 1)
+	if err := w.Register("audit.append", func(context.Context, *store.OutboxJob) error {
+		select {
+		case processed <- struct{}{}:
+		default:
+		}
+		cancel()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Run(ctx, time.Millisecond); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case <-processed:
+	default:
+		t.Fatal("Run did not process the job")
+	}
+}
+
+func TestRunOnceSurfacesClaimAndReapErrors(t *testing.T) {
+	ctx := context.Background()
+	want := errors.New("store unavailable")
+	st := newFakeOutbox()
+	st.claimErr = want
+	w := New(st)
+	if _, err := w.RunOnce(ctx); !errors.Is(err, want) {
+		t.Fatalf("claim error not surfaced: %v", err)
+	}
+	st.claimErr = nil
+	st.reapErr = want
+	if _, err := w.RunOnce(ctx); !errors.Is(err, want) {
+		t.Fatalf("reap error not surfaced: %v", err)
 	}
 }
 

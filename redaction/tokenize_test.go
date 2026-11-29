@@ -176,6 +176,31 @@ func TestTokenExpiryAndPurge(t *testing.T) {
 	}
 }
 
+func TestPurgeRemovesOnlyExpiredMappings(t *testing.T) {
+	tk := testTokenizer(t, time.Minute)
+	now := time.Now()
+	tk.now = func() time.Time { return now }
+	first, err := tk.Tokenize(testScope(), "0712345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	second, err := tk.Tokenize(testScope(), "0723456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Purge()
+	if tk.Len() != 1 {
+		t.Fatalf("expected one live token after purge, got %d", tk.Len())
+	}
+	if _, err := tk.RestoreHandle(first.ID, testScope(), first.Text); err != ErrTokenNotFound {
+		t.Fatalf("purged token should be gone, got %v", err)
+	}
+	if restored, err := tk.RestoreHandle(second.ID, testScope(), second.Text); err != nil || restored != "0723456789" {
+		t.Fatalf("live token was purged: %q, %v", restored, err)
+	}
+}
+
 func TestTokenizerKeyValidation(t *testing.T) {
 	for _, key := range [][]byte{nil, make([]byte, 16), make([]byte, 33)} {
 		if _, err := NewTokenizer(key, time.Minute); err != ErrInvalidTokenizerKey {
