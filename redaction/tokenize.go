@@ -158,6 +158,37 @@ func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, err
 	return TokenizeResult{ID: handle, Scope: scope, Text: out.String(), Tokens: tokens}, nil
 }
 
+// RestoreHandle restores text using only the opaque handle and scope. It is
+// the HTTP-facing form: callers never need to see or echo the token list.
+func (t *Tokenizer) RestoreHandle(id string, scope TokenScope, text string) (string, error) {
+	if !scope.valid() {
+		return "", ErrTokenScopeMismatch
+	}
+	t.mu.Lock()
+	entry, ok := t.entries[id]
+	if !ok {
+		t.mu.Unlock()
+		return "", ErrTokenNotFound
+	}
+	if t.now().Sub(entry.created) >= t.ttl {
+		delete(t.entries, id)
+		t.mu.Unlock()
+		return "", ErrTokenExpired
+	}
+	if !entry.scope.same(scope) {
+		t.mu.Unlock()
+		return "", ErrTokenScopeMismatch
+	}
+	delete(t.entries, id)
+	t.mu.Unlock()
+
+	tokens := make([]string, 0, len(entry.values))
+	for token := range entry.values {
+		tokens = append(tokens, token)
+	}
+	return t.restoreWithEntry(entry, tokens, text)
+}
+
 // Restore substitutes tokens with their original values. A handle can be used
 // once only: the entry is deleted on success, so a replay cannot recover PII.
 func (t *Tokenizer) Restore(result TokenizeResult, scope TokenScope, text string) (string, error) {
@@ -186,8 +217,12 @@ func (t *Tokenizer) Restore(result TokenizeResult, scope TokenScope, text string
 	delete(t.entries, result.ID)
 	t.mu.Unlock()
 
+	return t.restoreWithEntry(entry, result.Tokens, text)
+}
+
+func (t *Tokenizer) restoreWithEntry(entry *tokenEntry, tokens []string, text string) (string, error) {
 	out := text
-	for _, token := range result.Tokens {
+	for _, token := range tokens {
 		ciphertext, exists := entry.values[token]
 		if !exists {
 			return "", ErrTokenNotFound

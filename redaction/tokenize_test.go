@@ -52,6 +52,25 @@ func TestTokenizeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRestoreHandleRoundTrip(t *testing.T) {
+	tk := testTokenizer(t, time.Minute)
+	input := "call 0712345678 or jane@example.co.ke"
+	result, err := tk.Tokenize(testScope(), input)
+	if err != nil {
+		t.Fatalf("Tokenize: %v", err)
+	}
+	restored, err := tk.RestoreHandle(result.ID, testScope(), result.Text)
+	if err != nil || restored != input {
+		t.Fatalf("RestoreHandle: %q, %v", restored, err)
+	}
+	if _, err := tk.RestoreHandle(result.ID, testScope(), result.Text); err != ErrTokenNotFound {
+		t.Fatalf("handle must be single use, got %v", err)
+	}
+	if _, err := tk.RestoreHandle(result.ID, TokenScope{TenantID: "other", ActorID: "admin", OperationID: "op-1"}, result.Text); err != ErrTokenNotFound {
+		t.Fatalf("wrong scope after consumption: %v", err)
+	}
+}
+
 func TestTokenizeWithoutPIIHasNoHandle(t *testing.T) {
 	tk := testTokenizer(t, time.Minute)
 	result, err := tk.Tokenize(testScope(), "no sensitive identifiers here")

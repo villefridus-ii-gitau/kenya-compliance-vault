@@ -4,7 +4,9 @@ package api
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/mwangigitau/kenya-compliance-vault/decision"
 	"github.com/mwangigitau/kenya-compliance-vault/esign"
 	"github.com/mwangigitau/kenya-compliance-vault/odpc"
 	"github.com/mwangigitau/kenya-compliance-vault/redaction"
@@ -34,6 +38,14 @@ type MountOptions struct {
 	// RequireIdentity requires a valid WithIdentity context for protected requests.
 	// Health, the route catalog, the UI and HMAC webhooks remain accessible.
 	RequireIdentity bool
+
+	// DecisionEngine, when set, gates cross-border transfer evaluation with a
+	// fail-closed decision result attached to the response.
+	DecisionEngine *decision.Engine
+	// OutboxStore, when set, durably enqueues SignuDoc webhook follow-up work.
+	OutboxStore store.OutboxStore
+	// Tokenizer, when set, adds reversible tokenization to the /v1/redact endpoint.
+	Tokenizer *redaction.Tokenizer
 }
 
 // MaxRequestBodyBytes caps every API request body (JSON, multipart and
@@ -91,6 +103,9 @@ type Server struct {
 	mux             *http.ServeMux
 	requireIdentity bool
 	uiHTML          string
+	decisions       *decision.Engine
+	outbox          store.OutboxStore
+	tokenizer       *redaction.Tokenizer
 }
 
 // NewServer constructs an HTTP Server bound to v.
@@ -114,6 +129,9 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 	}
 	srv := NewServer(v)
 	srv.requireIdentity = opts.RequireIdentity
+	srv.decisions = opts.DecisionEngine
+	srv.outbox = opts.OutboxStore
+	srv.tokenizer = opts.Tokenizer
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	var handler http.Handler = srv
 	if prefix != "" {
@@ -668,7 +686,30 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": env.ID, "status": env.Status})
+	response := map[string]any{"id": env.ID, "status": env.Status}
+	if s.outbox != nil {
+		// The webhook body is the natural idempotency key: a retried delivery
+		// must not enqueue a second follow-up job.
+		sum := sha256.Sum256(body)
+		payload, err := json.Marshal(map[string]any{"envelope_id": env.ID, "status": env.Status})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		job := &store.OutboxJob{
+			ID:             crypto.RandomID("job"),
+			TenantID:       env.TenantID,
+			Kind:           "esign.webhook.followup",
+			IdempotencyKey: hex.EncodeToString(sum[:]),
+			Payload:        payload,
+		}
+		if err := s.outbox.EnqueueOutbox(r.Context(), job); err != nil && !errors.Is(err, store.ErrOutboxConflict) {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		response["outbox_job_id"] = job.ID
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleConsents(w http.ResponseWriter, r *http.Request) {
@@ -928,6 +969,29 @@ func (s *Server) handleTransferEvaluate(w http.ResponseWriter, r *http.Request) 
 	if !s.scope(w, r, &req.TenantID, &req.ActorID) {
 		return
 	}
+	if s.decisions != nil {
+		evidence := make([]decision.Attestation, 0, 3)
+		if req.ConsentID != "" {
+			evidence = append(evidence, decision.Attestation{Kind: "consent", Issuer: "vault", Reference: req.ConsentID, Valid: true})
+		}
+		if req.DPIAID != "" {
+			evidence = append(evidence, decision.Attestation{Kind: "dpia", Issuer: "vault", Reference: req.DPIAID, Valid: true})
+		}
+		if req.SafeguardsReference != "" {
+			evidence = append(evidence, decision.Attestation{Kind: "safeguards", Issuer: "vault", Reference: req.SafeguardsReference, Valid: true})
+		}
+		verdict := s.decisions.Decide(r.Context(), decision.Input{
+			TenantID: req.TenantID, SubjectID: req.SubjectID,
+			Operation: "transfer.evaluate", Evidence: evidence,
+		})
+		if !verdict.Passed() {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error": "transfer decision denied", "decision": verdict,
+			})
+			return
+		}
+	}
+
 	tr, err := s.Vault.Transfer.EvaluateAndRecord(r.Context(), req)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -937,7 +1001,11 @@ func (s *Server) handleTransferEvaluate(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, status, map[string]any{"error": err.Error(), "transfer": tr})
 		return
 	}
-	writeJSON(w, http.StatusOK, tr)
+	if s.decisions == nil {
+		writeJSON(w, http.StatusOK, tr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transfer": tr})
 }
 
 func (s *Server) handleTransfersList(w http.ResponseWriter, r *http.Request) {
@@ -1107,10 +1175,49 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Payload json.RawMessage `json:"payload"`
-		Text    string          `json:"text"`
+		Payload     json.RawMessage `json:"payload"`
+		Text        string          `json:"text"`
+		Tokenize    bool            `json:"tokenize"`
+		Restore     bool            `json:"restore"`
+		Handle      string          `json:"handle"`
+		TenantID    string          `json:"tenant_id"`
+		ActorID     string          `json:"actor_id"`
+		OperationID string          `json:"operation_id"`
 	}
 	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if s.tokenizer != nil && (body.Tokenize || body.Restore) {
+		tenantID, actorID := strings.TrimSpace(body.TenantID), strings.TrimSpace(body.ActorID)
+		if !s.scope(w, r, &tenantID, &actorID) {
+			return
+		}
+		scope := redaction.TokenScope{TenantID: tenantID, ActorID: actorID, OperationID: strings.TrimSpace(body.OperationID)}
+		if body.Tokenize && body.Restore {
+			writeError(w, http.StatusBadRequest, "tokenize and restore are mutually exclusive")
+			return
+		}
+		if body.Tokenize {
+			result, err := s.tokenizer.Tokenize(scope, body.Text)
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"tokenized_text": result.Text, "handle": result.ID, "tokens": result.Tokens,
+			})
+			return
+		}
+		restored, err := s.tokenizer.RestoreHandle(body.Handle, scope, body.Text)
+		if err != nil {
+			status := http.StatusUnprocessableEntity
+			if errors.Is(err, redaction.ErrTokenNotFound) || errors.Is(err, redaction.ErrTokenScopeMismatch) {
+				status = http.StatusForbidden
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"restored_text": restored})
 		return
 	}
 	resp := map[string]any{}
