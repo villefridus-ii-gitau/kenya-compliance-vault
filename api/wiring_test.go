@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	stdsql "database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/mwangigitau/kenya-compliance-vault/crypto"
 	"github.com/mwangigitau/kenya-compliance-vault/decision"
 	"github.com/mwangigitau/kenya-compliance-vault/esign"
+	"github.com/mwangigitau/kenya-compliance-vault/odpc"
 	"github.com/mwangigitau/kenya-compliance-vault/redaction"
 	"github.com/mwangigitau/kenya-compliance-vault/store"
 	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
@@ -27,6 +30,7 @@ func wiredServer(t *testing.T) (http.Handler, *vault.ComplianceVault, api.MountO
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
 	st, err := sqlstore.NewFromStdDB(db, sqlstore.Options{Dialect: sqlstore.DialectSQLite, TablePrefix: "kcv_"})
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +58,29 @@ func wiredServer(t *testing.T) (http.Handler, *vault.ComplianceVault, api.MountO
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := api.MountOptions{DecisionEngine: engine, OutboxStore: st, Tokenizer: tokenizer}
+	opts := api.MountOptions{
+		DecisionEngine: engine, OutboxStore: st, Tokenizer: tokenizer,
+		ResolveTransferEvidence: func(ctx context.Context, req odpc.EvaluateTransferRequest) ([]decision.Attestation, error) {
+			var evidence []decision.Attestation
+			if req.ConsentID != "" {
+				rec, err := st.GetConsent(ctx, req.TenantID, req.ConsentID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return nil, err
+				}
+				if err == nil && rec.SubjectID == req.SubjectID && rec.Status == store.ConsentGranted && rec.Purpose == "cross_border_transfer" {
+					evidence = append(evidence, decision.Attestation{
+						Kind: "consent", TenantID: req.TenantID, SubjectID: rec.SubjectID, Issuer: "vault", Reference: rec.ID, Valid: true,
+					})
+				}
+			}
+			if req.DPIAID == "d-1" && req.TenantID == "gck" && req.SubjectID == "P10023" {
+				evidence = append(evidence, decision.Attestation{
+					Kind: "dpia", TenantID: "gck", SubjectID: "P10023", Issuer: "test-reviewed-dpias", Reference: "d-1", Valid: true,
+				})
+			}
+			return evidence, nil
+		},
+	}
 	mux := http.NewServeMux()
 	if _, err := api.Mount(mux, v, opts); err != nil {
 		t.Fatal(err)
@@ -62,12 +88,19 @@ func wiredServer(t *testing.T) (http.Handler, *vault.ComplianceVault, api.MountO
 	return mux, v, opts, func() { _ = v.Close() }
 }
 
+func withTestIdentity(handler http.Handler, actor string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r.WithContext(api.WithIdentity(r.Context(), "gck", actor)))
+	})
+}
+
 func TestRedactEndpointTokenizeAndRestoreThroughAPI(t *testing.T) {
 	mux, _, _, closeFn := wiredServer(t)
 	defer closeFn()
 	url := "/v1/redact"
+	admin := withTestIdentity(mux, "admin")
 
-	code, tokenized := doJSON(t, mux, http.MethodPost, url, map[string]any{
+	code, tokenized := doJSON(t, admin, http.MethodPost, url, map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "outbound-screening",
 		"text": "call 0712345678 or jane@example.co.ke", "tokenize": true,
 	})
@@ -80,16 +113,23 @@ func TestRedactEndpointTokenizeAndRestoreThroughAPI(t *testing.T) {
 	}
 	handle, _ := tokenized["handle"].(string)
 
-	// Wrong actor must not be able to restore.
 	code, _ = doJSON(t, mux, http.MethodPost, url, map[string]any{
-		"tenant_id": "gck", "actor_id": "other", "operation_id": "outbound-screening",
+		"tenant_id": "gck", "actor_id": "admin", "operation_id": "outbound-screening",
+		"text": text, "restore": true, "handle": handle,
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("body identity must not authorize restoration, got %d", code)
+	}
+
+	code, _ = doJSON(t, withTestIdentity(mux, "other"), http.MethodPost, url, map[string]any{
+		"tenant_id": "gck", "actor_id": "admin", "operation_id": "outbound-screening",
 		"text": text, "restore": true, "handle": handle,
 	})
 	if code != http.StatusForbidden {
 		t.Fatalf("wrong actor should be forbidden, got %d", code)
 	}
 
-	code, restored := doJSON(t, mux, http.MethodPost, url, map[string]any{
+	code, restored := doJSON(t, admin, http.MethodPost, url, map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "outbound-screening",
 		"text": text, "restore": true, "handle": handle,
 	})
@@ -98,7 +138,7 @@ func TestRedactEndpointTokenizeAndRestoreThroughAPI(t *testing.T) {
 	}
 
 	// The same handle cannot be replayed.
-	code, _ = doJSON(t, mux, http.MethodPost, url, map[string]any{
+	code, _ = doJSON(t, admin, http.MethodPost, url, map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "outbound-screening",
 		"text": text, "restore": true, "handle": handle,
 	})
@@ -132,19 +172,22 @@ func TestTransferEndpointUsesDecisionEngine(t *testing.T) {
 		t.Fatalf("unexpected verdict: %+v", verdict)
 	}
 
-	// Consent and DPIA references satisfy the configured gate; the underlying
-	// transfer rules then record the evaluation.
-	code, _ = doJSON(t, mux, http.MethodPost, "/v1/consents", map[string]any{
+	code, denied = doJSON(t, mux, http.MethodPost, "/v1/transfers/evaluate", base)
+	if code != http.StatusUnprocessableEntity || denied["decision"] == nil {
+		t.Fatalf("unverified consent was accepted: %d %+v", code, denied)
+	}
+	code, consent := doJSON(t, mux, http.MethodPost, "/v1/consents", map[string]any{
 		"tenant_id": "gck", "subject_id": "P10023", "purpose": "cross_border_transfer", "policy_version": "2026.1",
 	})
 	if code != http.StatusCreated {
 		t.Fatalf("grant consent: %d", code)
 	}
+	base["consent_id"] = consent["id"]
 	code, allowed := doJSON(t, mux, http.MethodPost, "/v1/transfers/evaluate", base)
 	if code != http.StatusOK {
 		t.Fatalf("expected transfer approval, got %d %+v", code, allowed)
 	}
-	if allowed["transfer"] == nil {
+	if allowed["transfer"] == nil || allowed["decision"] == nil {
 		t.Fatalf("transfer record missing from response: %+v", allowed)
 	}
 }
@@ -162,6 +205,7 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
 	st, err := sqlstore.NewFromStdDB(db, sqlstore.Options{Dialect: sqlstore.DialectSQLite, TablePrefix: "kcv_"})
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +241,23 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(map[string]any{"event": "envelope.completed", "envelope_id": "ext_env_wired"})
+	if _, err := db.ExecContext(t.Context(), "CREATE TRIGGER reject_job BEFORE INSERT ON kcv_outbox BEGIN SELECT RAISE(ABORT, 'test write failed'); END"); err != nil {
+		t.Fatal(err)
+	}
+	rejected := httptest.NewRequest(http.MethodPost, "/v1/webhooks/signudoc", bytes.NewReader(body))
+	rejected.Header.Set("X-SignuDoc-Signature", "sha256="+crypto.SignWebhookHMAC(secret, body))
+	rejectedRec := httptest.NewRecorder()
+	mux.ServeHTTP(rejectedRec, rejected)
+	if rejectedRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("outbox failure: %d %s", rejectedRec.Code, rejectedRec.Body.String())
+	}
+	env, err := v.Store.GetEnvelopeByExternalID(t.Context(), "ext_env_wired")
+	if err != nil || env.Status != store.EnvelopeSent {
+		t.Fatalf("enqueue failure committed the envelope transition: %+v %v", env, err)
+	}
+	if _, err := db.ExecContext(t.Context(), "DROP TRIGGER reject_job"); err != nil {
+		t.Fatal(err)
+	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/signudoc", bytes.NewReader(body))
 	req.Header.Set("X-SignuDoc-Signature", "sha256="+crypto.SignWebhookHMAC(secret, body))
 	rec := httptest.NewRecorder()
@@ -222,6 +283,10 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 	mux.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("retried webhook: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var replay map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &replay); err != nil || replay["outbox_job_id"] != out["outbox_job_id"] {
+		t.Fatalf("retry returned a different job: %+v %v", replay, err)
 	}
 	duplicate, err := st.ClaimOutbox(t.Context(), "gck", time.Now().UTC(), time.Minute, 10)
 	if err != nil || len(duplicate) != 0 {

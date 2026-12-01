@@ -12,8 +12,8 @@ func validInput() Input {
 	return Input{
 		TenantID: "gck", SubjectID: "sub-1", Operation: "consent.grant",
 		Evidence: []Attestation{
-			{Kind: "identity", Issuer: "smile-id", Reference: "job-1", SubjectID: "sub-1", Valid: true},
-			{Kind: "sanctions", Issuer: "internal", Reference: "screen-1", Valid: true},
+			{Kind: "identity", Issuer: "smile-id", Reference: "job-1", TenantID: "gck", SubjectID: "sub-1", Valid: true},
+			{Kind: "sanctions", Issuer: "internal", Reference: "screen-1", TenantID: "gck", SubjectID: "sub-1", Valid: true},
 		},
 	}
 }
@@ -56,8 +56,27 @@ func TestEngineDeniesOnGateError(t *testing.T) {
 	if result.Passed() {
 		t.Fatal("gate error must deny")
 	}
-	if !strings.Contains(result.Reasons[0].Message, boom.Error()) || result.Reasons[0].Severity != SeverityCritical {
+	if strings.Contains(result.Reasons[0].Message, boom.Error()) || result.Reasons[0].Severity != SeverityCritical {
 		t.Fatalf("gate error reason: %+v", result.Reasons)
+	}
+}
+
+func TestEvidenceGateIgnoresUnscopedCandidatesWhenVerifiedEvidenceExists(t *testing.T) {
+	gate, err := NewEvidenceGate("evidence", "identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := validInput()
+	verified := in.Evidence[0]
+	in.Evidence[0].TenantID = "another-tenant"
+	passed, reasons, err := gate.Evaluate(t.Context(), in)
+	if err != nil || passed || len(reasons) != 1 || reasons[0].Code != "EVIDENCE_TENANT_MISMATCH" {
+		t.Fatalf("cross-tenant decision: passed=%t reasons=%v error=%v", passed, reasons, err)
+	}
+	in.Evidence = append(in.Evidence, verified)
+	passed, reasons, err = gate.Evaluate(t.Context(), in)
+	if err != nil || !passed || len(reasons) != 0 {
+		t.Fatalf("verified decision: passed=%t reasons=%v error=%v", passed, reasons, err)
 	}
 }
 

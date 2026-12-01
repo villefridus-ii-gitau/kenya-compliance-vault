@@ -4,9 +4,8 @@ package api
 
 import (
 	"bufio"
-	"crypto/sha256"
+	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,11 +14,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
 	"github.com/mwangigitau/kenya-compliance-vault/decision"
 	"github.com/mwangigitau/kenya-compliance-vault/esign"
 	"github.com/mwangigitau/kenya-compliance-vault/odpc"
@@ -42,11 +41,18 @@ type MountOptions struct {
 	// DecisionEngine, when set, gates cross-border transfer evaluation with a
 	// fail-closed decision result attached to the response.
 	DecisionEngine *decision.Engine
-	// OutboxStore, when set, durably enqueues SignuDoc webhook follow-up work.
+	// ResolveTransferEvidence loads verified attestations for the scoped request.
+	// Request references are lookup keys. The host validates the referenced records.
+	ResolveTransferEvidence TransferEvidenceResolver
+	// OutboxStore enables SignuDoc follow-ups. It must be the vault's primary
+	// transactional store so jobs and envelope updates commit together.
 	OutboxStore store.OutboxStore
 	// Tokenizer, when set, adds reversible tokenization to the /v1/redact endpoint.
 	Tokenizer *redaction.Tokenizer
 }
+
+// TransferEvidenceResolver supplies trusted evidence for a cross-border transfer.
+type TransferEvidenceResolver func(context.Context, odpc.EvaluateTransferRequest) ([]decision.Attestation, error)
 
 // MaxRequestBodyBytes caps every API request body (JSON, multipart and
 // webhooks) to protect the process from memory exhaustion via oversized input.
@@ -99,13 +105,14 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any, optional bool) 
 
 // Server exposes all Kenya Compliance Vault endpoints over HTTP.
 type Server struct {
-	Vault           *vault.ComplianceVault
-	mux             *http.ServeMux
-	requireIdentity bool
-	uiHTML          string
-	decisions       *decision.Engine
-	outbox          store.OutboxStore
-	tokenizer       *redaction.Tokenizer
+	Vault            *vault.ComplianceVault
+	mux              *http.ServeMux
+	requireIdentity  bool
+	uiHTML           string
+	decisions        *decision.Engine
+	transferEvidence TransferEvidenceResolver
+	webhookOutbox    bool
+	tokenizer        *redaction.Tokenizer
 }
 
 // NewServer constructs an HTTP Server bound to v.
@@ -130,7 +137,17 @@ func Mount(mux *http.ServeMux, v *vault.ComplianceVault, opts MountOptions) (*Se
 	srv := NewServer(v)
 	srv.requireIdentity = opts.RequireIdentity
 	srv.decisions = opts.DecisionEngine
-	srv.outbox = opts.OutboxStore
+	srv.transferEvidence = opts.ResolveTransferEvidence
+	if opts.OutboxStore != nil {
+		primary, err := store.TransactionalOutbox(v.Store)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.ValueOf(primary).Comparable() || primary != opts.OutboxStore {
+			return nil, fmt.Errorf("the webhook outbox must be the vault's primary transactional store")
+		}
+		srv.webhookOutbox = true
+	}
 	srv.tokenizer = opts.Tokenizer
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	var handler http.Handler = srv
@@ -668,7 +685,13 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	env, err := s.Vault.SignuDoc.VerifyAndIngestWebhookDelivery(r.Context(), r.Header, body)
+	var env *store.Envelope
+	var jobID string
+	if s.webhookOutbox {
+		env, jobID, err = s.Vault.SignuDoc.VerifyAndEnqueueWebhookDelivery(r.Context(), r.Header, body)
+	} else {
+		env, err = s.Vault.SignuDoc.VerifyAndIngestWebhookDelivery(r.Context(), r.Header, body)
+	}
 	if err != nil {
 		status := http.StatusUnprocessableEntity
 		switch {
@@ -678,6 +701,9 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, store.ErrConflict):
 			status = http.StatusConflict
+		case errors.Is(err, esign.ErrWebhookPersistence), errors.Is(err, store.ErrTransactionalOutboxRequired):
+			writeError(w, http.StatusServiceUnavailable, "webhook could not be persisted")
+			return
 		}
 		writeError(w, status, err.Error())
 		return
@@ -687,27 +713,8 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := map[string]any{"id": env.ID, "status": env.Status}
-	if s.outbox != nil {
-		// The webhook body is the natural idempotency key: a retried delivery
-		// must not enqueue a second follow-up job.
-		sum := sha256.Sum256(body)
-		payload, err := json.Marshal(map[string]any{"envelope_id": env.ID, "status": env.Status})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		job := &store.OutboxJob{
-			ID:             crypto.RandomID("job"),
-			TenantID:       env.TenantID,
-			Kind:           "esign.webhook.followup",
-			IdempotencyKey: hex.EncodeToString(sum[:]),
-			Payload:        payload,
-		}
-		if err := s.outbox.EnqueueOutbox(r.Context(), job); err != nil && !errors.Is(err, store.ErrOutboxConflict) {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		response["outbox_job_id"] = job.ID
+	if jobID != "" {
+		response["outbox_job_id"] = jobID
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -969,22 +976,25 @@ func (s *Server) handleTransferEvaluate(w http.ResponseWriter, r *http.Request) 
 	if !s.scope(w, r, &req.TenantID, &req.ActorID) {
 		return
 	}
+	var verdict *decision.Result
 	if s.decisions != nil {
-		evidence := make([]decision.Attestation, 0, 3)
-		if req.ConsentID != "" {
-			evidence = append(evidence, decision.Attestation{Kind: "consent", Issuer: "vault", Reference: req.ConsentID, Valid: true})
+		var evidence []decision.Attestation
+		if s.transferEvidence != nil {
+			var err error
+			evidence, err = s.transferEvidence(r.Context(), req)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error": "transfer evidence is unavailable", "code": "EVIDENCE_UNAVAILABLE",
+				})
+				return
+			}
 		}
-		if req.DPIAID != "" {
-			evidence = append(evidence, decision.Attestation{Kind: "dpia", Issuer: "vault", Reference: req.DPIAID, Valid: true})
-		}
-		if req.SafeguardsReference != "" {
-			evidence = append(evidence, decision.Attestation{Kind: "safeguards", Issuer: "vault", Reference: req.SafeguardsReference, Valid: true})
-		}
-		verdict := s.decisions.Decide(r.Context(), decision.Input{
+		result := s.decisions.Decide(r.Context(), decision.Input{
 			TenantID: req.TenantID, SubjectID: req.SubjectID,
 			Operation: "transfer.evaluate", Evidence: evidence,
 		})
-		if !verdict.Passed() {
+		verdict = &result
+		if !result.Passed() {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 				"error": "transfer decision denied", "decision": verdict,
 			})
@@ -998,14 +1008,18 @@ func (s *Server) handleTransferEvaluate(w http.ResponseWriter, r *http.Request) 
 		if errors.Is(err, odpc.ErrCrossBorderTransferBlocked) {
 			status = http.StatusUnprocessableEntity
 		}
-		writeJSON(w, status, map[string]any{"error": err.Error(), "transfer": tr})
+		response := map[string]any{"error": err.Error(), "transfer": tr}
+		if verdict != nil {
+			response["decision"] = verdict
+		}
+		writeJSON(w, status, response)
 		return
 	}
 	if s.decisions == nil {
 		writeJSON(w, http.StatusOK, tr)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"transfer": tr})
+	writeJSON(w, http.StatusOK, map[string]any{"transfer": tr, "decision": verdict})
 }
 
 func (s *Server) handleTransfersList(w http.ResponseWriter, r *http.Request) {
@@ -1181,14 +1195,22 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		Restore     bool            `json:"restore"`
 		Handle      string          `json:"handle"`
 		TenantID    string          `json:"tenant_id"`
-		ActorID     string          `json:"actor_id"`
 		OperationID string          `json:"operation_id"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if s.tokenizer != nil && (body.Tokenize || body.Restore) {
-		tenantID, actorID := strings.TrimSpace(body.TenantID), strings.TrimSpace(body.ActorID)
+	if body.Tokenize || body.Restore {
+		trusted, _ := r.Context().Value(identityKey{}).(identity)
+		if !trusted.valid() {
+			writeError(w, http.StatusUnauthorized, "authenticated tenant and actor are required")
+			return
+		}
+		if s.tokenizer == nil {
+			writeError(w, http.StatusServiceUnavailable, "reversible tokenization is not configured")
+			return
+		}
+		tenantID, actorID := body.TenantID, ""
 		if !s.scope(w, r, &tenantID, &actorID) {
 			return
 		}
@@ -1200,7 +1222,7 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		if body.Tokenize {
 			result, err := s.tokenizer.Tokenize(scope, body.Text)
 			if err != nil {
-				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				writeTokenizationError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1210,11 +1232,7 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		}
 		restored, err := s.tokenizer.RestoreHandle(body.Handle, scope, body.Text)
 		if err != nil {
-			status := http.StatusUnprocessableEntity
-			if errors.Is(err, redaction.ErrTokenNotFound) || errors.Is(err, redaction.ErrTokenScopeMismatch) {
-				status = http.StatusForbidden
-			}
-			writeError(w, status, err.Error())
+			writeTokenizationError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"restored_text": restored})
@@ -1233,6 +1251,19 @@ func (s *Server) handleRedact(w http.ResponseWriter, r *http.Request) {
 		resp["redacted_text"] = redaction.RedactString(body.Text)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func writeTokenizationError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, redaction.ErrTokenNotFound), errors.Is(err, redaction.ErrTokenScopeMismatch), errors.Is(err, redaction.ErrTokenExpired):
+		writeError(w, http.StatusForbidden, "token handle is unavailable")
+	case errors.Is(err, redaction.ErrTokenTextTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, redaction.ErrTokenizerFull):
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	default:
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	}
 }
 
 func (s *Server) handleVerifyRun(w http.ResponseWriter, r *http.Request) {

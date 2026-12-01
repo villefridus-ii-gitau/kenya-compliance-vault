@@ -137,6 +137,27 @@ func TestRestoreIsSingleUse(t *testing.T) {
 	}
 }
 
+func TestTokenizerEnforcesInputMappingAndOutputLimits(t *testing.T) {
+	tk := testTokenizer(t, time.Minute)
+	if _, err := tk.Tokenize(testScope(), strings.Repeat("x", MaxTokenTextBytes+1)); err != ErrTokenTextTooLarge {
+		t.Fatalf("tokenization text limit: %v", err)
+	}
+	if _, err := tk.Tokenize(testScope(), strings.Repeat("0712345678 ", maxTokenMatches+1)); err != ErrTooManyTokens {
+		t.Fatalf("token mapping limit: %v", err)
+	}
+	if tk.Len() != 0 {
+		t.Fatal("rejected requests created token mappings")
+	}
+	original := strings.Repeat("x", 250) + "@test.invalid"
+	value, err := tk.Tokenize(testScope(), original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tk.RestoreHandle(value.ID, testScope(), strings.Repeat(value.Text+" ", 300)); err != ErrTokenTextTooLarge {
+		t.Fatalf("restoration output limit: %v", err)
+	}
+}
+
 func TestRestoreRejectsUnknownAndTamperedHandles(t *testing.T) {
 	tk := testTokenizer(t, time.Minute)
 	result, err := tk.Tokenize(testScope(), "call 0712345678")

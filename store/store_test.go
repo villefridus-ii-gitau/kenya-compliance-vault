@@ -133,6 +133,51 @@ func runStoreConformance(t *testing.T, st store.Store) {
 	}
 }
 
+func runOutboxConformance(t *testing.T, st *sqlstore.Store) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	job := &store.OutboxJob{ID: "job_1", TenantID: "gck", Kind: "test", IdempotencyKey: "reference", NextAttemptAt: now.Add(time.Nanosecond)}
+	if err := st.EnqueueOutbox(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	other := *job
+	other.TenantID, other.ID = "GCK", "job_2"
+	if err := st.EnqueueOutbox(ctx, &other); err != nil {
+		t.Fatalf("other tenant's idempotency key: %v", err)
+	}
+	duplicate := *job
+	duplicate.ID = "job_3"
+	if err := st.EnqueueOutbox(ctx, &duplicate); !errors.Is(err, store.ErrOutboxConflict) {
+		t.Fatalf("duplicate job: %v", err)
+	}
+	saved, err := st.GetOutboxByKey(ctx, job.TenantID, job.IdempotencyKey)
+	if err != nil || saved.ID != job.ID {
+		t.Fatalf("find by tenant and key: %+v, %v", saved, err)
+	}
+	if jobs, err := st.ClaimOutbox(ctx, job.TenantID, now, time.Second, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("claim before due: %v, %v", jobs, err)
+	}
+	due := job.NextAttemptAt
+	claimed, err := st.ClaimOutbox(ctx, job.TenantID, due, time.Second, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != job.ID {
+		t.Fatalf("scoped claim when due: %v, %v", claimed, err)
+	}
+	if err := st.FailOutboxLease(ctx, job.ID, claimed[0].Attempts, due, store.OutboxPending, due.Add(time.Minute), "retry"); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := st.ClaimOutbox(ctx, job.TenantID, due.Add(time.Minute), time.Second, 1)
+	if err != nil || len(retried) != 1 {
+		t.Fatalf("retry: %v, %v", retried, err)
+	}
+	if err := st.CompleteOutboxLease(ctx, job.ID, claimed[0].Attempts, due.Add(time.Minute)); !errors.Is(err, store.ErrOutboxLeaseLost) {
+		t.Fatalf("stale completion: %v", err)
+	}
+	if err := st.CompleteOutboxLease(ctx, job.ID, retried[0].Attempts, due.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExternalSQLStoreConformance(t *testing.T) {
 	for _, target := range []struct {
 		dialect sqlstore.Dialect
@@ -153,7 +198,7 @@ func TestExternalSQLStoreConformance(t *testing.T) {
 			}
 			t.Cleanup(func() {
 				defer st.Close()
-				for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses", "audit_log"} {
+				for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses", "audit_log", "outbox"} {
 					if _, err := st.DB().Exec("DROP TABLE IF EXISTS " + prefix + table); err != nil {
 						t.Errorf("cleaning up %s%s: %v", prefix, table, err)
 					}
@@ -167,6 +212,7 @@ func TestExternalSQLStoreConformance(t *testing.T) {
 				}
 			}
 			runStoreConformance(t, st)
+			runOutboxConformance(t, st)
 		})
 	}
 }
@@ -185,6 +231,7 @@ func TestStoreAcrossSharedDedicatedSplitAndNoSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	runStoreConformance(t, dedDB)
+	runOutboxConformance(t, dedDB)
 	_ = dedDB.Close()
 
 	// 3. Shared Host Application DB (hosts app "patients" table alongside "kcv_*" tables)

@@ -23,10 +23,14 @@ var (
 	ErrNoHandler = errors.New("no outbox handler registered")
 	// ErrDuplicateRegistration protects against silently replacing a handler.
 	ErrDuplicateRegistration = errors.New("outbox handler already registered")
+	// ErrLeaseStoreRequired indicates that a worker store cannot fence leased attempts.
+	ErrLeaseStoreRequired = errors.New("outbox worker requires a lease-aware store")
+	errHandlerPanic       = errors.New("outbox handler panicked")
 )
 
 // Handler performs the side effect for a job kind. Returning an error schedules
-// a retry; returning nil completes the job.
+// a retry; returning nil completes the job. Handlers must honor the context
+// deadline and deduplicate side effects by job ID.
 type Handler func(ctx context.Context, job *store.OutboxJob) error
 
 // Result summarizes one drain pass.
@@ -59,6 +63,7 @@ func New(st store.OutboxStore) *Worker {
 		maxBackoff:  time.Hour,
 		batchSize:   16,
 		now:         time.Now,
+		logger:      slog.Default(),
 	}
 }
 
@@ -79,33 +84,53 @@ func (w *Worker) Register(kind string, handler Handler) error {
 // SetLease overrides the lease duration (useful in tests).
 func (w *Worker) SetLease(d time.Duration) {
 	if d > 0 {
+		w.mu.Lock()
 		w.lease = d
+		w.mu.Unlock()
 	}
 }
 
 // SetLogger sets an optional structured logger.
-func (w *Worker) SetLogger(logger *slog.Logger) { w.logger = logger }
+func (w *Worker) SetLogger(logger *slog.Logger) {
+	w.mu.Lock()
+	w.logger = logger
+	w.mu.Unlock()
+}
 
-// RunOnce claims and processes one batch of due jobs.
+// RunOnce reaps expired jobs and processes up to one batch. Each job is claimed
+// just before its handler runs, so queued jobs keep their full lease.
 func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
-	now := w.now()
-	jobs, err := w.store.ClaimOutbox(ctx, "", now, w.lease, w.batchSize)
-	if err != nil {
-		return Result{}, err
+	st, ok := w.store.(store.LeasedOutboxStore)
+	if !ok {
+		return Result{}, ErrLeaseStoreRequired
 	}
-	reaped, err := w.store.ReapOutbox(ctx, now)
+	w.mu.RLock()
+	lease := w.lease
+	w.mu.RUnlock()
+	reaped, err := st.ReapOutbox(ctx, w.now())
 	if err != nil {
 		return Result{}, err
 	}
 	result := Result{Reaped: reaped}
-	for _, job := range jobs {
+	for range w.batchSize {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if w.execute(ctx, job) {
+		jobs, err := st.ClaimOutbox(ctx, "", w.now(), lease, 1)
+		if err != nil {
+			return result, err
+		}
+		if len(jobs) == 0 {
+			break
+		}
+		passed, err := w.execute(ctx, st, jobs[0])
+		if passed {
 			result.Processed++
 		} else {
 			result.Failed++
+		}
+		if err != nil {
+			return result, err
 		}
 	}
 	return result, nil
@@ -113,6 +138,9 @@ func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
 
 // Run drains jobs every interval until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context, interval time.Duration) error {
+	if _, ok := w.store.(store.LeasedOutboxStore); !ok {
+		return ErrLeaseStoreRequired
+	}
 	if interval <= 0 {
 		interval = time.Second
 	}
@@ -124,68 +152,74 @@ func (w *Worker) Run(ctx context.Context, interval time.Duration) error {
 			return nil
 		case <-ticker.C:
 			result, err := w.RunOnce(ctx)
-			if err != nil && w.logger != nil {
-				w.logger.WarnContext(ctx, "outbox drain failed", "error", err)
-			} else if w.logger != nil && (result.Processed > 0 || result.Failed > 0 || result.Reaped > 0) {
-				w.logger.InfoContext(ctx, "outbox drain", "processed", result.Processed,
+			w.mu.RLock()
+			logger := w.logger
+			w.mu.RUnlock()
+			if err != nil && logger != nil && ctx.Err() == nil {
+				logger.WarnContext(ctx, "outbox drain failed", "error", err)
+			} else if logger != nil && (result.Processed > 0 || result.Failed > 0 || result.Reaped > 0) {
+				logger.InfoContext(ctx, "outbox drain", "processed", result.Processed,
 					"failed", result.Failed, "reaped", result.Reaped)
 			}
 		}
 	}
 }
 
-func (w *Worker) execute(ctx context.Context, job *store.OutboxJob) bool {
+func (w *Worker) execute(ctx context.Context, st store.LeasedOutboxStore, job *store.OutboxJob) (bool, error) {
 	w.mu.RLock()
 	handler, ok := w.handlers[job.Kind]
 	w.mu.RUnlock()
+	if job.Attempts <= 0 || !w.now().Before(job.LockedUntil) {
+		return false, store.ErrOutboxLeaseLost
+	}
 	if !ok {
-		return w.fail(ctx, job, fmt.Errorf("%w: %s", ErrNoHandler, job.Kind))
+		return false, w.fail(ctx, st, job, ErrNoHandler.Error())
 	}
 
-	handled := make(chan error, 1)
-	go func() {
-		defer func() {
-			if p := recover(); p != nil {
-				handled <- fmt.Errorf("outbox handler panicked: %v", p)
-			}
-		}()
-		handled <- handler(ctx, job)
-	}()
-	select {
-	case err := <-handled:
-		if err == nil {
-			if err := w.store.CompleteOutbox(ctx, job.ID); err != nil {
-				if w.logger != nil {
-					w.logger.ErrorContext(ctx, "completing outbox job", "id", job.ID, "error", err)
-				}
-				return false
-			}
-			return true
-		}
-		return w.fail(ctx, job, err)
-	case <-ctx.Done():
-		return false
+	// Keep the claim immutable even if a callback mutates its copy.
+	input := *job
+	handlerCtx, cancel := context.WithDeadline(ctx, job.LockedUntil)
+	defer cancel()
+	if err := handlerCtx.Err(); err != nil {
+		return false, err
 	}
+	err := invokeHandler(handlerCtx, handler, &input)
+	if err == nil {
+		// A handler that completed as the worker stopped can still acknowledge.
+		settle, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		err = st.CompleteOutboxLease(settle, job.ID, job.Attempts, w.now())
+		return err == nil, err
+	}
+	reason := "outbox handler failed"
+	switch {
+	case errors.Is(err, errHandlerPanic):
+		reason = errHandlerPanic.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "outbox handler timed out"
+	}
+	return false, w.fail(ctx, st, job, reason)
 }
 
-func (w *Worker) fail(ctx context.Context, job *store.OutboxJob, handlerErr error) bool {
-	attempts := job.Attempts + 1
+func invokeHandler(ctx context.Context, handler Handler, job *store.OutboxJob) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errHandlerPanic
+		}
+	}()
+	return handler(ctx, job)
+}
+
+func (w *Worker) fail(ctx context.Context, st store.LeasedOutboxStore, job *store.OutboxJob, reason string) error {
+	now := w.now()
 	status := store.OutboxPending
-	if attempts >= job.MaxAttempts {
+	if job.Attempts >= job.MaxAttempts {
 		status = store.OutboxDeadLetter
 	}
-	backoff := w.baseBackoff * time.Duration(attempts*attempts)
-	if backoff > w.maxBackoff {
-		backoff = w.maxBackoff
-	}
-	next := w.now().Add(backoff)
+	attempts := min(job.Attempts, 1000)
+	next := now.Add(min(w.baseBackoff*time.Duration(attempts*attempts), w.maxBackoff))
 	if status == store.OutboxDeadLetter {
 		next = time.Time{}
 	}
-	if err := w.store.FailOutbox(ctx, job.ID, status, next, handlerErr.Error()); err != nil {
-		if w.logger != nil {
-			w.logger.ErrorContext(ctx, "recording outbox failure", "id", job.ID, "error", err)
-		}
-	}
-	return false
+	return st.FailOutboxLease(ctx, job.ID, job.Attempts, now, status, next, reason)
 }

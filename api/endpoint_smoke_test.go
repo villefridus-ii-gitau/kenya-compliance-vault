@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/mwangigitau/kenya-compliance-vault/api"
 )
 
 // TestEveryCatalogEndpointResponds walks the published route catalog and
@@ -65,7 +67,7 @@ func TestEveryCatalogEndpointResponds(t *testing.T) {
 func TestRedactEndpointRejectsConflictingModes(t *testing.T) {
 	mux, _, _, closeFn := wiredServer(t)
 	defer closeFn()
-	code, _ := doJSON(t, mux, http.MethodPost, "/v1/redact", map[string]any{
+	code, _ := doJSON(t, withTestIdentity(mux, "admin"), http.MethodPost, "/v1/redact", map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "op",
 		"text": "0712345678", "tokenize": true, "restore": true,
 	})
@@ -77,7 +79,7 @@ func TestRedactEndpointRejectsConflictingModes(t *testing.T) {
 func TestRedactEndpointTokenizesTextWithoutPII(t *testing.T) {
 	mux, _, _, closeFn := wiredServer(t)
 	defer closeFn()
-	code, out := doJSON(t, mux, http.MethodPost, "/v1/redact", map[string]any{
+	code, out := doJSON(t, withTestIdentity(mux, "admin"), http.MethodPost, "/v1/redact", map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "op",
 		"text": "nothing sensitive here", "tokenize": true,
 	})
@@ -86,14 +88,19 @@ func TestRedactEndpointTokenizesTextWithoutPII(t *testing.T) {
 	}
 }
 
-func TestRedactEndpointRejectsUnconfiguredRestore(t *testing.T) {
-	mux, _, _, closeFn := wiredServer(t)
+func TestRedactEndpointRejectsUnknownHandleAndUnavailableTokenizer(t *testing.T) {
+	mux, v, _, closeFn := wiredServer(t)
 	defer closeFn()
-	code, _ := doJSON(t, mux, http.MethodPost, "/v1/redact", map[string]any{
+	body := map[string]any{
 		"tenant_id": "gck", "actor_id": "admin", "operation_id": "op",
 		"text": "[PII_abc]", "restore": true, "handle": "missing",
-	})
+	}
+	code, _ := doJSON(t, withTestIdentity(mux, "admin"), http.MethodPost, "/v1/redact", body)
 	if code != http.StatusForbidden {
 		t.Fatalf("unknown handle should be forbidden, got %d", code)
+	}
+	code, _ = doJSON(t, withTestIdentity(api.NewServer(v), "admin"), http.MethodPost, "/v1/redact", body)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable tokenizer: %d", code)
 	}
 }

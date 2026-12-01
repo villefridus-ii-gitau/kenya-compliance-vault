@@ -1,11 +1,3 @@
-// Package redaction — reversible tokenization for outbound calls.
-//
-// RedactString is deliberately one-way: audit evidence must never be
-// reversible. Some outbound integrations (screening vendors, signing links,
-// notification providers) need the original value back in the response. This
-// file provides that boundary without weakening the audit path: tokens are
-// random, encrypted at rest, bound to a tenant/actor/operation, short-lived,
-// and single-use.
 package redaction
 
 import (
@@ -23,7 +15,7 @@ var (
 	// ErrInvalidTokenizerKey is returned when the AES-256 key is not 32 bytes.
 	ErrInvalidTokenizerKey = errors.New("tokenizer key must be 32 bytes")
 	// ErrEmptyTokenScope is returned when a scope field is empty.
-	ErrEmptyTokenScope = errors.New("token scope requires tenant, actor and operation")
+	ErrEmptyTokenScope = errors.New("token scope requires tenant, actor and operation of 1 to 128 bytes each")
 	// ErrTokenNotFound is returned for unknown, already-restored or purged tokens.
 	ErrTokenNotFound = errors.New("token not found")
 	// ErrTokenExpired is returned when the token lifetime has elapsed.
@@ -32,11 +24,19 @@ var (
 	ErrTokenScopeMismatch = errors.New("token scope mismatch")
 	// ErrTokenizerFull is returned when the in-flight token table is full.
 	ErrTokenizerFull = errors.New("token table is full")
+	// ErrTokenTextTooLarge is returned when a tokenization input or output exceeds MaxTokenTextBytes.
+	ErrTokenTextTooLarge = errors.New("tokenization text exceeds 64 KiB")
+	// ErrTooManyTokens bounds the number of mappings created by one request.
+	ErrTooManyTokens = errors.New("tokenization matches more than 128 values")
 )
+
+// MaxTokenTextBytes bounds both input and output of reversible tokenization.
+const MaxTokenTextBytes = 64 << 10
 
 const (
 	defaultTokenTTL  = 10 * time.Minute
 	maxTokenEntries  = 4096
+	maxTokenMatches  = 128
 	tokenPrefix      = "[PII_"
 	tokenSuffix      = "]"
 	tokenRandomBytes = 16
@@ -47,6 +47,7 @@ const (
 var piiTokenPattern = regexp.MustCompile(
 	`(?:\+?254|0)(?:7|1)\d{8}\b|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}|(?i:\b[AP]\d{9}[A-Z]\b)|\b\d{8}\b`,
 )
+var tokenPlaceholderPattern = regexp.MustCompile(`\[PII_[a-f0-9]{32}\]`)
 
 // TokenScope binds a token to the request that created it. Empty fields are
 // rejected so a token can never be restored by an unrelated caller.
@@ -57,7 +58,12 @@ type TokenScope struct {
 }
 
 func (s TokenScope) valid() bool {
-	return s.TenantID != "" && s.ActorID != "" && s.OperationID != ""
+	for _, part := range []string{s.TenantID, s.ActorID, s.OperationID} {
+		if len(part) > 128 || strings.TrimSpace(part) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (s TokenScope) same(other TokenScope) bool {
@@ -114,15 +120,28 @@ func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, err
 	if !scope.valid() {
 		return TokenizeResult{}, ErrEmptyTokenScope
 	}
-	matches := piiTokenPattern.FindAllStringIndex(text, -1)
+	if len(text) > MaxTokenTextBytes {
+		return TokenizeResult{}, ErrTokenTextTooLarge
+	}
+	matches := piiTokenPattern.FindAllStringIndex(text, maxTokenMatches+1)
+	if len(matches) > maxTokenMatches {
+		return TokenizeResult{}, ErrTooManyTokens
+	}
 	if len(matches) == 0 {
 		return TokenizeResult{Scope: scope, Text: text}, nil
 	}
 
 	values := make(map[string][]byte, len(matches))
 	tokens := make([]string, 0, len(matches))
+	size := len(text)
+	for _, match := range matches {
+		size += len(tokenPrefix) + tokenRandomBytes*2 + len(tokenSuffix) - (match[1] - match[0])
+	}
+	if size > MaxTokenTextBytes {
+		return TokenizeResult{}, ErrTokenTextTooLarge
+	}
 	var out strings.Builder
-	out.Grow(len(text) + len(matches)*16)
+	out.Grow(size)
 	last := 0
 	for _, match := range matches {
 		original := text[match[0]:match[1]]
@@ -150,9 +169,11 @@ func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, err
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.purgeLocked()
 	if len(t.entries) >= maxTokenEntries {
-		return TokenizeResult{}, ErrTokenizerFull
+		t.purgeLocked()
+		if len(t.entries) >= maxTokenEntries {
+			return TokenizeResult{}, ErrTokenizerFull
+		}
 	}
 	t.entries[handle] = &tokenEntry{scope: scope, values: values, created: t.now()}
 	return TokenizeResult{ID: handle, Scope: scope, Text: out.String(), Tokens: tokens}, nil
@@ -161,32 +182,7 @@ func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, err
 // RestoreHandle restores text using only the opaque handle and scope. It is
 // the HTTP-facing form: callers never need to see or echo the token list.
 func (t *Tokenizer) RestoreHandle(id string, scope TokenScope, text string) (string, error) {
-	if !scope.valid() {
-		return "", ErrTokenScopeMismatch
-	}
-	t.mu.Lock()
-	entry, ok := t.entries[id]
-	if !ok {
-		t.mu.Unlock()
-		return "", ErrTokenNotFound
-	}
-	if t.now().Sub(entry.created) >= t.ttl {
-		delete(t.entries, id)
-		t.mu.Unlock()
-		return "", ErrTokenExpired
-	}
-	if !entry.scope.same(scope) {
-		t.mu.Unlock()
-		return "", ErrTokenScopeMismatch
-	}
-	delete(t.entries, id)
-	t.mu.Unlock()
-
-	tokens := make([]string, 0, len(entry.values))
-	for token := range entry.values {
-		tokens = append(tokens, token)
-	}
-	return t.restoreWithEntry(entry, tokens, text)
+	return t.restore(id, scope, nil, text)
 }
 
 // Restore substitutes tokens with their original values. A handle can be used
@@ -195,45 +191,95 @@ func (t *Tokenizer) Restore(result TokenizeResult, scope TokenScope, text string
 	if !scope.valid() || !result.Scope.valid() || !result.Scope.same(scope) {
 		return "", ErrTokenScopeMismatch
 	}
+	if len(text) > MaxTokenTextBytes {
+		return "", ErrTokenTextTooLarge
+	}
 	if result.ID == "" {
 		return text, nil
 	}
-
-	t.mu.Lock()
-	entry, ok := t.entries[result.ID]
-	if !ok {
-		t.mu.Unlock()
-		return "", ErrTokenNotFound
-	}
-	if t.now().Sub(entry.created) >= t.ttl {
-		delete(t.entries, result.ID)
-		t.mu.Unlock()
-		return "", ErrTokenExpired
-	}
-	if !entry.scope.same(scope) {
-		t.mu.Unlock()
-		return "", ErrTokenScopeMismatch
-	}
-	delete(t.entries, result.ID)
-	t.mu.Unlock()
-
-	return t.restoreWithEntry(entry, result.Tokens, text)
+	return t.restore(result.ID, scope, result.Tokens, text)
 }
 
-func (t *Tokenizer) restoreWithEntry(entry *tokenEntry, tokens []string, text string) (string, error) {
-	out := text
-	for _, token := range tokens {
-		ciphertext, exists := entry.values[token]
-		if !exists {
-			return "", ErrTokenNotFound
-		}
-		original, err := crypto.DecryptAESGCM(t.key, ciphertext)
-		if err != nil {
-			return "", fmt.Errorf("decrypting token value: %w", err)
-		}
-		out = strings.ReplaceAll(out, token, string(original))
+func (t *Tokenizer) restore(id string, scope TokenScope, tokens []string, text string) (string, error) {
+	if !scope.valid() {
+		return "", ErrTokenScopeMismatch
 	}
-	return out, nil
+	if len(text) > MaxTokenTextBytes {
+		return "", ErrTokenTextTooLarge
+	}
+	if len(id) != tokenHandleBytes*2 || len(tokens) > maxTokenMatches {
+		return "", ErrTokenNotFound
+	}
+	values, err := t.consume(id, scope, tokens)
+	if err != nil {
+		return "", err
+	}
+	return t.restoreText(values, text)
+}
+
+func (t *Tokenizer) consume(id string, scope TokenScope, tokens []string) (map[string][]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[id]
+	if !ok {
+		return nil, ErrTokenNotFound
+	}
+	if t.now().Sub(entry.created) >= t.ttl {
+		delete(t.entries, id)
+		return nil, ErrTokenExpired
+	}
+	if !entry.scope.same(scope) {
+		return nil, ErrTokenScopeMismatch
+	}
+	values := entry.values
+	if tokens != nil {
+		values = make(map[string][]byte, len(tokens))
+		for _, token := range tokens {
+			ciphertext, ok := entry.values[token]
+			if !ok {
+				return nil, ErrTokenNotFound
+			}
+			values[token] = ciphertext
+		}
+	}
+	delete(t.entries, id)
+	return values, nil
+}
+
+func (t *Tokenizer) restoreText(values map[string][]byte, text string) (string, error) {
+	var out strings.Builder
+	originals := make(map[string][]byte, len(values))
+	last := 0
+	for _, match := range tokenPlaceholderPattern.FindAllStringIndex(text, -1) {
+		token := text[match[0]:match[1]]
+		ciphertext, ok := values[token]
+		if !ok {
+			continue
+		}
+		original, ok := originals[token]
+		if !ok {
+			var err error
+			original, err = crypto.DecryptAESGCM(t.key, ciphertext)
+			if err != nil {
+				return "", fmt.Errorf("decrypting token value: %w", err)
+			}
+			originals[token] = original
+		}
+		if out.Len()+match[0]-last+len(original) > MaxTokenTextBytes {
+			return "", ErrTokenTextTooLarge
+		}
+		out.WriteString(text[last:match[0]])
+		out.Write(original)
+		last = match[1]
+	}
+	if last == 0 {
+		return text, nil
+	}
+	if out.Len()+len(text)-last > MaxTokenTextBytes {
+		return "", ErrTokenTextTooLarge
+	}
+	out.WriteString(text[last:])
+	return out.String(), nil
 }
 
 // Purge removes expired mappings. Call it periodically when the tokenizer is

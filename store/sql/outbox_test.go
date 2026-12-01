@@ -50,7 +50,7 @@ func TestOutboxEnqueueClaimComplete(t *testing.T) {
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claimed=%d err=%v", len(claimed), err)
 	}
-	if claimed[0].ID != "job-1" || string(claimed[0].Payload) != `{"entry":"abc"}` || claimed[0].Attempts != 0 {
+	if claimed[0].ID != "job-1" || string(claimed[0].Payload) != `{"entry":"abc"}` || claimed[0].Attempts != 1 {
 		t.Fatalf("unexpected claimed job: %+v", claimed[0])
 	}
 	if claimed[0].Status != store.OutboxRunning || claimed[0].LockedUntil.IsZero() {
@@ -61,7 +61,7 @@ func TestOutboxEnqueueClaimComplete(t *testing.T) {
 	if err != nil || len(again) != 0 {
 		t.Fatalf("leased job was claimed twice: %d, err=%v", len(again), err)
 	}
-	if err := st.CompleteOutbox(ctx, "job-1"); err != nil {
+	if err := st.CompleteOutboxLease(ctx, "job-1", claimed[0].Attempts, time.Now()); err != nil {
 		t.Fatalf("CompleteOutbox: %v", err)
 	}
 	remaining, err := st.ClaimOutbox(ctx, "gck", time.Now().UTC().Add(time.Hour), time.Minute, 10)
@@ -86,13 +86,17 @@ func TestOutboxEnqueueRejectsDuplicateKey(t *testing.T) {
 func TestOutboxFailAndReap(t *testing.T) {
 	ctx := context.Background()
 	st := newOutboxTestStore(t)
-	_ = st.EnqueueOutbox(ctx, outboxJob("job-1"))
+	job := outboxJob("job-1")
+	job.MaxAttempts = 3
+	if err := st.EnqueueOutbox(ctx, job); err != nil {
+		t.Fatal(err)
+	}
 	claimed, err := st.ClaimOutbox(ctx, "gck", time.Now().UTC(), time.Second, 1)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim: %d, %v", len(claimed), err)
 	}
 	future := time.Now().UTC().Add(time.Minute)
-	if err := st.FailOutbox(ctx, "job-1", store.OutboxPending, future, "provider down"); err != nil {
+	if err := st.FailOutboxLease(ctx, "job-1", claimed[0].Attempts, time.Now(), store.OutboxPending, future, "provider down"); err != nil {
 		t.Fatalf("FailOutbox: %v", err)
 	}
 	notDue, _ := st.ClaimOutbox(ctx, "gck", time.Now().UTC(), time.Minute, 1)
@@ -100,7 +104,7 @@ func TestOutboxFailAndReap(t *testing.T) {
 		t.Fatalf("job retried before next_attempt_at")
 	}
 	due, err := st.ClaimOutbox(ctx, "gck", future, time.Minute, 1)
-	if err != nil || len(due) != 1 || due[0].Attempts != 1 || due[0].LastError != "provider down" {
+	if err != nil || len(due) != 1 || due[0].Attempts != 2 || due[0].LastError != "provider down" {
 		t.Fatalf("retry: %+v err=%v", due, err)
 	}
 	// Simulate a worker crash: expired lease must be reclaimed.
@@ -118,10 +122,15 @@ func TestOutboxDeadLettersExhaustedJobs(t *testing.T) {
 	ctx := context.Background()
 	st := newOutboxTestStore(t)
 	job := outboxJob("job-1")
-	job.Attempts = job.MaxAttempts
-	_ = st.EnqueueOutbox(ctx, job)
-	_, _ = st.ClaimOutbox(ctx, "gck", time.Now().UTC(), time.Second, 1)
-	_, err := st.ReapOutbox(ctx, time.Now().UTC().Add(time.Hour))
+	job.MaxAttempts = 1
+	if err := st.EnqueueOutbox(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimOutbox(ctx, "gck", time.Now().UTC(), time.Second, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v, %v", claimed, err)
+	}
+	_, err = st.ReapOutbox(ctx, time.Now().UTC().Add(time.Hour))
 	if err != nil {
 		t.Fatalf("ReapOutbox: %v", err)
 	}
@@ -131,6 +140,60 @@ func TestOutboxDeadLettersExhaustedJobs(t *testing.T) {
 	}
 	if status != string(store.OutboxDeadLetter) {
 		t.Fatalf("expected DEAD_LETTER, got %s", status)
+	}
+}
+
+func TestOutboxReapedLeaseCannotChangeNewAttempt(t *testing.T) {
+	st := newOutboxTestStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if err := st.EnqueueOutbox(ctx, outboxJob("job-1")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.ClaimOutbox(ctx, "gck", now, time.Second, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %v, %v", first, err)
+	}
+	expired := first[0].LockedUntil
+	if err := st.CompleteOutboxLease(ctx, "job-1", first[0].Attempts, expired); !errors.Is(err, store.ErrOutboxLeaseLost) {
+		t.Fatalf("completion at lease expiration: %v", err)
+	}
+	if reaped, err := st.ReapOutbox(ctx, expired); err != nil || reaped != 1 {
+		t.Fatalf("reap: %d, %v", reaped, err)
+	}
+	next, err := st.ClaimOutbox(ctx, "gck", expired, time.Second, 1)
+	if err != nil || len(next) != 1 {
+		t.Fatalf("second claim: %v, %v", next, err)
+	}
+	if err := st.FailOutboxLease(ctx, "job-1", first[0].Attempts, expired, store.OutboxPending, expired, "stale"); !errors.Is(err, store.ErrOutboxLeaseLost) {
+		t.Fatalf("stale claim changed the new attempt: %v", err)
+	}
+	if err := st.CompleteOutboxLease(ctx, "job-1", next[0].Attempts, expired); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOutboxTimestampMigrationAndSubsecondOrdering(t *testing.T) {
+	st := newOutboxTestStore(t)
+	ctx := t.Context()
+	base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	job := outboxJob("job-1")
+	job.NextAttemptAt = base.Add(time.Nanosecond)
+	if err := st.EnqueueOutbox(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a legacy value written with RFC3339Nano.
+	if _, err := st.DB().ExecContext(ctx, "UPDATE kcv_outbox SET next_attempt_at = ? WHERE id = ?", base.Add(200*time.Millisecond).Format(time.RFC3339Nano), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := st.ClaimOutbox(ctx, "", base, time.Second, 1); err != nil || len(jobs) != 0 {
+		t.Fatalf("claimed before due: %v, %v", jobs, err)
+	}
+	if jobs, err := st.ClaimOutbox(ctx, "", base.Add(200*time.Millisecond), time.Second, 1); err != nil || len(jobs) != 1 {
+		t.Fatalf("not claimed when due: %v, %v", jobs, err)
 	}
 }
 

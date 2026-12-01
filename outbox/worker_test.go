@@ -31,7 +31,7 @@ func (f *fakeOutbox) EnqueueOutbox(_ context.Context, job *store.OutboxJob) erro
 	return nil
 }
 
-func (f *fakeOutbox) ClaimOutbox(_ context.Context, _ string, now time.Time, _ time.Duration, limit int) ([]*store.OutboxJob, error) {
+func (f *fakeOutbox) ClaimOutbox(_ context.Context, _ string, now time.Time, lease time.Duration, limit int) ([]*store.OutboxJob, error) {
 	f.claimCalls++
 	if f.claimErr != nil {
 		return nil, f.claimErr
@@ -40,10 +40,32 @@ func (f *fakeOutbox) ClaimOutbox(_ context.Context, _ string, now time.Time, _ t
 	for _, job := range f.jobs {
 		if job.Status == store.OutboxPending && !job.NextAttemptAt.After(now) && len(claimed) < limit {
 			job.Status = store.OutboxRunning
-			claimed = append(claimed, job)
+			job.Attempts++
+			job.LockedUntil = now.Add(lease)
+			copy := *job
+			claimed = append(claimed, &copy)
 		}
 	}
 	return claimed, nil
+}
+
+func (f *fakeOutbox) CompleteOutboxLease(ctx context.Context, id string, attempt int, now time.Time) error {
+	if !f.isCurrent(id, attempt, now) {
+		return store.ErrOutboxLeaseLost
+	}
+	return f.CompleteOutbox(ctx, id)
+}
+
+func (f *fakeOutbox) FailOutboxLease(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	if !f.isCurrent(id, attempt, now) {
+		return store.ErrOutboxLeaseLost
+	}
+	return f.FailOutbox(ctx, id, status, next, lastError)
+}
+
+func (f *fakeOutbox) isCurrent(id string, attempt int, now time.Time) bool {
+	job := f.jobs[id]
+	return job != nil && job.Status == store.OutboxRunning && job.Attempts == attempt && now.Before(job.LockedUntil)
 }
 
 func (f *fakeOutbox) CompleteOutbox(_ context.Context, id string) error {
@@ -59,7 +81,6 @@ func (f *fakeOutbox) CompleteOutbox(_ context.Context, id string) error {
 func (f *fakeOutbox) FailOutbox(_ context.Context, id string, status store.OutboxStatus, next time.Time, lastError string) error {
 	if job := f.jobs[id]; job != nil {
 		job.Status = status
-		job.Attempts++
 		job.NextAttemptAt = next
 		job.LastError = lastError
 	}
@@ -87,7 +108,14 @@ func TestRunOnceCompletesJob(t *testing.T) {
 	_ = st.EnqueueOutbox(ctx, testJob())
 	w := New(st)
 	called := 0
-	if err := w.Register("audit.append", func(context.Context, *store.OutboxJob) error { called++; return nil }); err != nil {
+	if err := w.Register("audit.append", func(ctx context.Context, job *store.OutboxJob) error {
+		called++
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(job.LockedUntil) {
+			t.Errorf("handler deadline = %v, want lease deadline %v", deadline, job.LockedUntil)
+		}
+		job.ID = "changed-by-handler"
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := w.RunOnce(ctx)
@@ -127,7 +155,7 @@ func TestRunOnceRetriesWithBackoffThenDeadLetters(t *testing.T) {
 	if job := st.jobs["job-1"]; job.Status != store.OutboxDeadLetter {
 		t.Fatalf("expected DEAD_LETTER, got %s", job.Status)
 	}
-	if job := st.jobs["job-1"]; job.LastError != handlerErr.Error() {
+	if job := st.jobs["job-1"]; job.LastError != "outbox handler failed" {
 		t.Fatalf("last error not recorded: %q", job.LastError)
 	}
 }

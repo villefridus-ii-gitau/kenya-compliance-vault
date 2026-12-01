@@ -19,6 +19,8 @@ import (
 	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
 	"github.com/mwangigitau/kenya-compliance-vault/store"
 	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func TestSequentialSigningKICA83BAndSealTamperDetection(t *testing.T) {
@@ -188,16 +190,7 @@ func TestSignuDocExternalAdapterAndWebhookHMAC(t *testing.T) {
 
 	whBody := []byte(`{"type":"envelope.completed","timestamp":"2026-11-20T09:00:00Z","data":{"envelope":{"id":"sd_ext_999","signers":[{"ref":"s1","status":"signed","signedAt":"2026-11-20T08:59:00Z"}]}}}`)
 	signed := func(body []byte, at time.Time) http.Header {
-		const id = "msg_signudoc_test"
-		timestamp := strconv.FormatInt(at.Unix(), 10)
-		mac := hmac.New(sha256.New, webhookKey)
-		_, _ = io.WriteString(mac, id+"."+timestamp+".")
-		_, _ = mac.Write(body)
-		headers := make(http.Header)
-		headers.Set("Webhook-Id", id)
-		headers.Set("Webhook-Timestamp", timestamp)
-		headers.Set("Webhook-Signature", "v1,invalid v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
-		return headers
+		return signTestDelivery(webhookKey, "msg_signudoc_test", body, at)
 	}
 	headers := signed(whBody, time.Now())
 	if _, err := client.VerifyAndIngestWebhookDelivery(ctx, headers, []byte("{}")); !errors.Is(err, ErrInvalidWebhookSignature) {
@@ -216,5 +209,55 @@ func TestSignuDocExternalAdapterAndWebhookHMAC(t *testing.T) {
 	testBody := []byte(`{"type":"webhook.test"}`)
 	if env, err := client.VerifyAndIngestWebhookDelivery(ctx, signed(testBody, time.Now()), testBody); env != nil || err != nil {
 		t.Fatalf("signudoc webhook.test = %+v (%v)", env, err)
+	}
+}
+
+func signTestDelivery(key []byte, id string, body []byte, at time.Time) http.Header {
+	timestamp := strconv.FormatInt(at.Unix(), 10)
+	mac := hmac.New(sha256.New, key)
+	_, _ = io.WriteString(mac, id+"."+timestamp+".")
+	_, _ = mac.Write(body)
+	headers := make(http.Header)
+	headers.Set("Webhook-Id", id)
+	headers.Set("Webhook-Timestamp", timestamp)
+	headers.Set("Webhook-Signature", "v1,invalid v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	return headers
+}
+
+func TestStandardWebhookOutboxBindsDeliveryIDToContent(t *testing.T) {
+	ctx := t.Context()
+	st, err := sqlstore.OpenContext(ctx, sqlstore.DialectSQLite, ":memory:", sqlstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	env := &store.Envelope{ID: "env_1", TenantID: "gck", ExternalProvider: "signudoc", ExternalID: "ext_1", Status: store.EnvelopeSent}
+	if err := st.SaveEnvelope(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	client := NewSignuDocClient(SignuDocConfig{WebhookSecret: "whsec_" + base64.StdEncoding.EncodeToString(key)}, st, audit.NewLogger(st))
+	deliver := func(body []byte) (*store.Envelope, string, error) {
+		return client.VerifyAndEnqueueWebhookDelivery(ctx, signTestDelivery(key, "msg_1", body, time.Now()), body)
+	}
+	viewed := []byte(`{"type":"envelope.viewed","data":{"envelope":{"id":"ext_1"}}}`)
+	updated, jobID, err := deliver(viewed)
+	if err != nil || jobID == "" || updated.Status != store.EnvelopeInProgress {
+		t.Fatalf("first delivery: %+v %q %v", updated, jobID, err)
+	}
+	replay, repeatedID, err := deliver(viewed)
+	if err != nil || repeatedID != jobID || replay.Revision != updated.Revision {
+		t.Fatalf("replay: %+v %q %v", replay, repeatedID, err)
+	}
+	completed := []byte(`{"type":"envelope.completed","data":{"envelope":{"id":"ext_1"}}}`)
+	if _, _, err := deliver(completed); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("changed delivery was not rejected: %v", err)
+	}
+	current, err := st.GetEnvelope(ctx, env.TenantID, env.ID)
+	if err != nil || current.Status != updated.Status || current.Revision != updated.Revision {
+		t.Fatalf("changed delivery mutated the envelope: %+v %v", current, err)
 	}
 }

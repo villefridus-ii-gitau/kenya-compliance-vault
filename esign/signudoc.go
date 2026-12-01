@@ -371,6 +371,22 @@ func signuDocDispatchPayload(title string, signers []store.Signer, fields []stor
 
 // VerifyAndIngestWebhook accepts the legacy raw-body HMAC format for custom integrations.
 func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHeader string, body []byte) (*store.Envelope, error) {
+	delivery, err := c.verifyLegacyWebhook(signatureHeader, body)
+	if err != nil {
+		return nil, err
+	}
+	return c.ingestWebhook(ctx, delivery)
+}
+
+type webhookDelivery struct {
+	event    SignuDocWebhookEvent
+	snapshot []signuDocSignerState
+	id       string
+}
+
+var errInvalidWebhookEvent = errors.New("invalid webhook event")
+
+func (c *SignuDocClient) verifyLegacyWebhook(signatureHeader string, body []byte) (*webhookDelivery, error) {
 	if c == nil || c.store == nil {
 		return nil, fmt.Errorf("SignuDoc client has no store configured")
 	}
@@ -387,19 +403,27 @@ func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHe
 	if err := json.Unmarshal(body, &ev); err != nil {
 		return nil, fmt.Errorf("parsing SignuDoc webhook JSON: %w", err)
 	}
-	return c.ingestWebhook(ctx, ev, nil)
+	return newWebhookDelivery(ev, nil, "")
 }
 
 // VerifyAndIngestWebhookDelivery verifies Standard Webhooks deliveries from SignuDoc.
 // A verified webhook.test message returns nil, nil. A legacy secret selects
 // the raw-body HMAC protocol for custom providers.
 func (c *SignuDocClient) VerifyAndIngestWebhookDelivery(ctx context.Context, headers http.Header, body []byte) (*store.Envelope, error) {
+	delivery, err := c.verifyWebhookDelivery(headers, body)
+	if err != nil || delivery == nil {
+		return nil, err
+	}
+	return c.ingestWebhook(ctx, delivery)
+}
+
+func (c *SignuDocClient) verifyWebhookDelivery(headers http.Header, body []byte) (*webhookDelivery, error) {
 	if c == nil || !strings.HasPrefix(c.cfg.WebhookSecret, "whsec_") {
 		signature := headers.Get("X-SignuDoc-Signature")
 		if signature == "" {
 			signature = headers.Get("X-Webhook-Signature")
 		}
-		return c.VerifyAndIngestWebhook(ctx, signature, body)
+		return c.verifyLegacyWebhook(signature, body)
 	}
 	if c.store == nil {
 		return nil, fmt.Errorf("SignuDoc client has no store configured")
@@ -436,7 +460,7 @@ func (c *SignuDocClient) VerifyAndIngestWebhookDelivery(ctx context.Context, hea
 		Event: delivery.Type, EnvelopeID: delivery.Data.Envelope.ID, SignerID: delivery.Data.Signer.localID(),
 		Timestamp: delivery.Timestamp, Reason: delivery.Data.Reason,
 	}
-	return c.ingestWebhook(ctx, ev, delivery.Data.Envelope.Signers)
+	return newWebhookDelivery(ev, delivery.Data.Envelope.Signers, headers.Get("Webhook-Id"))
 }
 
 func verifyDeliverySignature(key []byte, headers http.Header, body []byte, now time.Time) bool {
@@ -463,7 +487,7 @@ func verifyDeliverySignature(key []byte, headers http.Header, body []byte, now t
 	return false
 }
 
-func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEvent, snapshot []signuDocSignerState) (*store.Envelope, error) {
+func newWebhookDelivery(ev SignuDocWebhookEvent, snapshot []signuDocSignerState, id string) (*webhookDelivery, error) {
 	if strings.TrimSpace(ev.EnvelopeID) == "" || len(ev.EnvelopeID) > 128 {
 		return nil, fmt.Errorf("webhook missing envelope_id")
 	}
@@ -472,17 +496,40 @@ func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEv
 		return nil, err
 	}
 	ev.Event = event
+	return &webhookDelivery{event: ev, snapshot: snapshot, id: id}, nil
+}
 
-	env, err := c.store.GetEnvelopeByExternalID(ctx, ev.EnvelopeID)
+func getWebhookEnvelope(ctx context.Context, st store.Store, delivery *webhookDelivery) (*store.Envelope, error) {
+	env, err := st.GetEnvelopeByExternalID(ctx, delivery.event.EnvelopeID)
 	if err != nil {
 		return nil, err
 	}
 	if env.ExternalProvider != "signudoc" {
 		return nil, store.ErrNotFound
 	}
+	return env, nil
+}
+
+func (c *SignuDocClient) ingestWebhook(ctx context.Context, delivery *webhookDelivery) (*store.Envelope, error) {
+	env, err := getWebhookEnvelope(ctx, c.store, delivery)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := applyWebhook(ctx, c.store, env, delivery)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		c.auditWebhook(ctx, env, delivery.event)
+	}
+	return env, nil
+}
+
+func applyWebhook(ctx context.Context, st store.Store, env *store.Envelope, delivery *webhookDelivery) (bool, error) {
+	ev := delivery.event
 	switch env.Status {
 	case store.EnvelopeCompleted, store.EnvelopeDeclined, store.EnvelopeVoided, store.EnvelopeExpired:
-		return env, nil
+		return false, nil
 	}
 
 	eventTime, err := time.Parse(time.RFC3339Nano, ev.Timestamp)
@@ -492,24 +539,24 @@ func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEv
 	eventTime = eventTime.UTC()
 	switch ev.Event {
 	case "envelope.sent":
-		return env, nil // Dispatch already records the sent state.
+		return false, nil // Dispatch already records the sent state.
 	case "envelope.viewed", "signer.viewed":
 		if env.Status == store.EnvelopeSent {
 			env.Status = store.EnvelopeInProgress
 		} else {
-			return env, nil
+			return false, nil
 		}
 	case "signer.signed":
 		if strings.TrimSpace(ev.SignerID) == "" {
-			return nil, fmt.Errorf("webhook signer.signed is missing signer_id")
+			return false, fmt.Errorf("%w: signer.signed is missing signer_id", errInvalidWebhookEvent)
 		}
 		index := slices.IndexFunc(env.Signers, func(s store.Signer) bool { return s.ID == ev.SignerID })
 		if index < 0 {
-			return nil, fmt.Errorf("webhook references unknown signer_id %q on envelope %q", ev.SignerID, env.ID)
+			return false, fmt.Errorf("%w: unknown signer_id %q on envelope %q", errInvalidWebhookEvent, ev.SignerID, env.ID)
 		}
 		signer := &env.Signers[index]
 		if signer.Status == store.SignerSigned {
-			return env, nil
+			return false, nil
 		}
 		signer.Status = store.SignerSigned
 		signer.SignedAt = &eventTime
@@ -517,10 +564,10 @@ func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEv
 	case "envelope.completed":
 		for i := range env.Signers {
 			signer := &env.Signers[i]
-			index := slices.IndexFunc(snapshot, func(s signuDocSignerState) bool { return s.localID() == signer.ID })
-			if index >= 0 && snapshot[index].Status == "signed" {
+			index := slices.IndexFunc(delivery.snapshot, func(s signuDocSignerState) bool { return s.localID() == signer.ID })
+			if index >= 0 && delivery.snapshot[index].Status == "signed" {
 				signer.Status = store.SignerSigned
-				signer.SignedAt = snapshot[index].SignedAt
+				signer.SignedAt = delivery.snapshot[index].SignedAt
 			}
 		}
 		env.Status = store.EnvelopeCompleted
@@ -533,9 +580,13 @@ func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEv
 		env.Status = store.EnvelopeExpired
 	}
 
-	if err := store.UpdateEnvelope(ctx, c.store, env); err != nil {
-		return nil, err
+	if err := store.UpdateEnvelope(ctx, st, env); err != nil {
+		return false, err
 	}
+	return true, nil
+}
+
+func (c *SignuDocClient) auditWebhook(ctx context.Context, env *store.Envelope, ev SignuDocWebhookEvent) {
 	if c.audit != nil {
 		c.audit.RecordBestEffort(ctx, audit.Event{
 			TenantID: env.TenantID, ActorID: "signudoc-webhook", Action: "signudoc.webhook." + ev.Event,
@@ -543,7 +594,6 @@ func (c *SignuDocClient) ingestWebhook(ctx context.Context, ev SignuDocWebhookEv
 			Details: map[string]any{"external_id": ev.EnvelopeID, "signer_id": ev.SignerID},
 		})
 	}
-	return env, nil
 }
 
 func encodePubB64(pub []byte) string {

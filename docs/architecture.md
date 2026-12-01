@@ -166,6 +166,28 @@ Use one writer for the generic backend. Implement an indexed `store.Store`
 with conditional updates and atomic tenant/sequence uniqueness when multiple
 processes write to the same records.
 
+## Durable webhook follow-ups
+
+With `MountOptions.OutboxStore` set to the vault's primary SQL store, a verified
+SignuDoc delivery commits the envelope update and its follow-up job together.
+`store.TransactionalOutbox(v.Store)` returns the correct primary when the vault
+uses a split audit database. Custom adapters must implement
+`store.TransactionalOutboxStore` and provide transaction-bound job reads and
+writes. Audit entries still follow the vault's separate audit write policy.
+
+Register `esign.WebhookFollowUpKind` on an `outbox.Worker` and run it as a
+managed background task. The job payload contains the envelope ID, status,
+event and body digest. Only those fields are persisted in the payload. The
+worker claims each job immediately before calling its
+handler. Retries use bounded backoff and count expired leases toward the
+attempt limit. Workers use `store.LeasedOutboxStore` to reject updates from
+expired and replaced claims.
+
+Delivery can repeat if a worker stops after an external side effect. Use
+`OutboxJob.ID` as the downstream idempotency key and honor the handler's
+context deadline. Keep clocks synchronized across workers and alert on the
+age of pending jobs, repeated lease expirations and `DEAD_LETTER` jobs.
+
 ## Blob storage
 
 | Implementation | Notes |

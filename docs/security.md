@@ -62,8 +62,11 @@ webhooks to the surrounding host policy.
   Preserve the signing key material and verify old seals before changing keys.
 - Run migrations with a schema-owner account and use a restricted runtime role
   where possible. An upgrade on MySQL or MariaDB converts the audit tenant
-  column and adds indexes. Schedule the migration for a maintenance window on
-  large databases.
+  column and outbox tenant and idempotency columns to byte-exact identifiers.
+  The migration also normalizes timestamps already stored in the outbox and
+  adds a lease index. Stop old outbox writers and workers before running
+  `migrate`, then restart them on the upgraded version. Allow a maintenance
+  window for large databases.
 
 ## Protect signing and webhooks
 
@@ -86,6 +89,24 @@ webhooks to the surrounding host policy.
   with HMAC-SHA256. Keep the body and signature out of logs, and use network
   restrictions and replay controls appropriate to your provider. An ambiguous
   external envelope ID returns a conflict.
+
+## Verify integration evidence and scope reversible data
+
+Configure `MountOptions.ResolveTransferEvidence` when an evidence gate
+depends on external records. Use request references to find the records and
+verify their issuer, tenant, subject, applicability and freshness. Return an
+attestation only after the host has verified it. The evidence gate checks the
+tenant and subject on every required kind. A resolver outage returns
+`503 EVIDENCE_UNAVAILABLE` and the transfer is left unevaluated.
+
+Reversible tokenization always requires a trusted `WithIdentity` context.
+Use one operation ID per outbound request and keep the handle in the
+originating application. Send the tokenized text to the recipient. Mappings
+are encrypted in process memory, expire after the configured TTL, and can be
+used once. A restart discards them. Route restoration back to the process
+that issued the handle and call `Tokenizer.Purge` periodically on long-running
+instances. Text outside the identifier patterns may still contain sensitive
+information.
 
 ## Verify tenant data and audit continuity
 

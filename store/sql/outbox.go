@@ -2,57 +2,78 @@ package sql
 
 import (
 	"context"
+	stdsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/mwangigitau/kenya-compliance-vault/store"
 )
 
-const outboxTimeFormat = time.RFC3339Nano
+// The fixed width keeps SQL text ordering chronological, including when one
+// of the timestamps falls on an exact second.
+const outboxTimeFormat = "2006-01-02T15:04:05.000000000Z"
 
-var outboxColumns = []string{
-	"id", "tenant_id", "kind", "idempotency_key", "payload", "attempts", "max_attempts",
-	"status", "next_attempt_at", "locked_until", "last_error", "created_at",
-}
+const maxOutboxPayloadBytes = 1 << 20
 
-func formatOutboxTime(t time.Time) string {
-	return t.UTC().Format(outboxTimeFormat)
-}
+const outboxColumns = "id, tenant_id, kind, idempotency_key, payload, attempts, max_attempts, status, next_attempt_at, locked_until, last_error, created_at"
 
-func parseOutboxTime(raw string) time.Time {
-	if raw == "" {
-		return time.Time{}
+func formatOutboxTime(t time.Time) string { return t.UTC().Format(outboxTimeFormat) }
+
+func (s *Store) normalizeOutboxTimes(ctx context.Context) error {
+	// Older versions wrote RFC3339Nano, which omits trailing zeroes.
+	for _, column := range []string{"next_attempt_at", "locked_until", "created_at"} {
+		col := s.quoteIdent(column)
+		length := "LENGTH(" + col + ")"
+		update := "UPDATE " + s.table("outbox") + " SET " + col + " = CASE WHEN " + length + " = 20" +
+			" THEN CONCAT(SUBSTR(" + col + ", 1, 19), '.000000000Z')" +
+			" ELSE CONCAT(SUBSTR(" + col + ", 1, " + length + " - 1), SUBSTR('000000000', 1, 30 - " + length + "), 'Z') END" +
+			" WHERE " + length + " BETWEEN 20 AND 29 AND SUBSTR(" + col + ", " + length + ", 1) = 'Z'"
+		if _, err := s.db.ExecContext(ctx, update); err != nil {
+			return fmt.Errorf("normalizing outbox timestamps: %w", err)
+		}
 	}
-	t, err := time.Parse(outboxTimeFormat, raw)
-	if err != nil {
-		return time.Time{}
+	query := "UPDATE " + s.table("outbox") + " SET status = 'DEAD_LETTER', last_error = 'outbox attempt limit reached'" +
+		" WHERE status = 'PENDING' AND attempts >= max_attempts"
+	if _, err := s.db.ExecContext(ctx, query); err != nil {
+		return fmt.Errorf("migrating exhausted outbox jobs: %w", err)
 	}
-	return t
+	return nil
 }
 
 func isOutboxUniqueViolation(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate") ||
-		strings.Contains(msg, "constraint failed")
+	var postgres interface{ SQLState() string }
+	var sqlite interface{ Code() int }
+	return errors.Is(err, &mysql.MySQLError{Number: 1062}) ||
+		(errors.As(err, &postgres) && postgres.SQLState() == "23505") ||
+		(errors.As(err, &sqlite) && (sqlite.Code() == 1555 || sqlite.Code() == 2067))
 }
 
-// EnqueueOutbox inserts a durable job. A duplicate (tenant, idempotency key)
-// returns store.ErrOutboxConflict so EnqueueTx can replay the earlier outcome.
+// EnqueueOutbox inserts a durable job and rejects duplicate keys.
 func (s *Store) EnqueueOutbox(ctx context.Context, job *store.OutboxJob) error {
-	if job == nil || job.ID == "" || job.Kind == "" {
+	if job == nil || strings.TrimSpace(job.ID) == "" || strings.TrimSpace(job.Kind) == "" {
 		return errors.New("outbox job requires id and kind")
 	}
 	if job.IdempotencyKey == "" {
 		job.IdempotencyKey = job.ID
 	}
+	for _, value := range []string{job.ID, job.TenantID, job.Kind, job.IdempotencyKey} {
+		if len(value) > 128 || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+			return errors.New("outbox identifiers must be valid UTF-8, at most 128 bytes, and contain no NUL")
+		}
+	}
 	if job.MaxAttempts <= 0 {
 		job.MaxAttempts = 8
+	}
+	if job.Status == "" {
+		job.Status = store.OutboxPending
+	}
+	if job.Status != store.OutboxPending || job.Attempts < 0 || job.Attempts >= job.MaxAttempts || job.MaxAttempts > 1000 {
+		return errors.New("outbox job must be pending with attempts below max_attempts (1 to 1000)")
 	}
 	if job.CreatedAt.IsZero() {
 		job.CreatedAt = time.Now().UTC()
@@ -60,28 +81,25 @@ func (s *Store) EnqueueOutbox(ctx context.Context, job *store.OutboxJob) error {
 	if job.NextAttemptAt.IsZero() {
 		job.NextAttemptAt = job.CreatedAt
 	}
-	if job.Status == "" {
-		job.Status = store.OutboxPending
+	payload := job.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage("{}")
 	}
-	payload := string(job.Payload)
-	if payload == "" {
-		payload = "{}"
+	if len(payload) > maxOutboxPayloadBytes || !utf8.Valid(payload) || !json.Valid(payload) {
+		return errors.New("outbox payload must be valid UTF-8 JSON and at most 1 MiB")
 	}
-	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", s.table("outbox"),
-		strings.Join(outboxColumns, ", "), placeholders(len(outboxColumns), s.ph))
-	_, err := s.db.ExecContext(ctx, query,
-		job.ID, job.TenantID, job.Kind, job.IdempotencyKey, payload, job.Attempts, job.MaxAttempts,
-		string(job.Status), formatOutboxTime(job.NextAttemptAt), "", "", formatOutboxTime(job.CreatedAt))
+	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", s.table("outbox"), outboxColumns, placeholders(12, s.ph))
+	_, err := s.db.ExecContext(ctx, query, job.ID, job.TenantID, job.Kind, job.IdempotencyKey, string(payload),
+		job.Attempts, job.MaxAttempts, job.Status, formatOutboxTime(job.NextAttemptAt), "", "", formatOutboxTime(job.CreatedAt))
+	if isOutboxUniqueViolation(err) {
+		return store.ErrOutboxConflict
+	}
 	if err != nil {
-		if isOutboxUniqueViolation(err) {
-			return store.ErrOutboxConflict
-		}
 		return fmt.Errorf("enqueueing outbox job: %w", err)
 	}
 	return nil
 }
 
-// placeholders returns n comma-separated dialect placeholders starting at 1.
 func placeholders(n int, ph func(int) string) string {
 	parts := make([]string, n)
 	for i := range parts {
@@ -90,123 +108,175 @@ func placeholders(n int, ph func(int) string) string {
 	return strings.Join(parts, ", ")
 }
 
-// ClaimOutbox atomically leases up to limit due jobs. The conditional UPDATE
-// makes concurrent workers safe on every supported dialect.
+// ClaimOutbox leases due jobs. Every claim increments the attempt number,
+// which fences a worker after its lease has been reaped or replaced.
 func (s *Store) ClaimOutbox(ctx context.Context, tenantID string, now time.Time, lease time.Duration, limit int) ([]*store.OutboxJob, error) {
-	if limit <= 0 {
-		limit = 1
+	if lease <= 0 {
+		return nil, errors.New("outbox lease must be positive")
 	}
-	selectQuery := fmt.Sprintf("SELECT id FROM %s WHERE status = %s AND next_attempt_at <= %s",
+	limit = min(max(limit, 1), 1000)
+	stamp := formatOutboxTime(now)
+	query := fmt.Sprintf("SELECT id, attempts FROM %s WHERE status = %s AND next_attempt_at <= %s AND attempts < max_attempts",
 		s.table("outbox"), s.ph(1), s.ph(2))
-	args := []any{string(store.OutboxPending), formatOutboxTime(now)}
+	args := []any{store.OutboxPending, stamp}
 	if tenantID != "" {
-		selectQuery += " AND tenant_id = " + s.ph(3)
+		query += " AND " + s.eq("tenant_id", 3)
 		args = append(args, tenantID)
 	}
-	selectQuery += " ORDER BY next_attempt_at, id LIMIT " + fmt.Sprintf("%d", limit)
+	query += " ORDER BY next_attempt_at, id" + s.page(limit, 0)
 
-	rows, err := s.db.QueryContext(ctx, selectQuery, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("claiming outbox jobs: %w", err)
+		return nil, fmt.Errorf("listing due outbox jobs: %w", err)
 	}
-	var ids []string
+	defer rows.Close()
+	type candidate struct {
+		id       string
+		attempts int
+	}
+	var candidates []candidate
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
+		var job candidate
+		if err := rows.Scan(&job.id, &job.attempts); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		candidates = append(candidates, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 
-	lockedUntil := formatOutboxTime(now.Add(lease))
-	claimed := make([]*store.OutboxJob, 0, len(ids))
-	for _, id := range ids {
-		update := fmt.Sprintf("UPDATE %s SET status = %s, locked_until = %s WHERE id = %s AND status = %s",
-			s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-		result, err := s.db.ExecContext(ctx, update, string(store.OutboxRunning), lockedUntil, id, string(store.OutboxPending))
+	lockedUntil := now.Add(lease)
+	claimed := make([]*store.OutboxJob, 0, len(candidates))
+	update := fmt.Sprintf("UPDATE %s SET status = %s, locked_until = %s, attempts = attempts + 1 WHERE %s AND status = %s AND attempts = %s AND next_attempt_at <= %s AND attempts < max_attempts",
+		s.table("outbox"), s.ph(1), s.ph(2), s.eq("id", 3), s.ph(4), s.ph(5), s.ph(6))
+	for _, candidate := range candidates {
+		result, err := s.db.ExecContext(ctx, update, store.OutboxRunning, formatOutboxTime(lockedUntil), candidate.id,
+			store.OutboxPending, candidate.attempts, stamp)
 		if err != nil {
-			return claimed, fmt.Errorf("leasing outbox job %s: %w", id, err)
+			return claimed, fmt.Errorf("leasing outbox job: %w", err)
 		}
 		affected, err := result.RowsAffected()
-		if err != nil || affected == 0 {
-			continue
-		}
-		job, err := s.getOutboxJob(ctx, id)
 		if err != nil {
 			return claimed, err
 		}
-		if job != nil {
+		if affected == 0 {
+			continue
+		}
+		job, err := s.getOutboxJob(ctx, s.eq("id", 1), candidate.id)
+		if err != nil {
+			return claimed, err
+		}
+		if job.Status == store.OutboxRunning && job.Attempts == candidate.attempts+1 && job.LockedUntil.Equal(lockedUntil) {
 			claimed = append(claimed, job)
 		}
 	}
 	return claimed, nil
 }
 
-func (s *Store) getOutboxJob(ctx context.Context, id string) (*store.OutboxJob, error) {
-	query := "SELECT " + strings.Join(outboxColumns, ", ") + " FROM " + s.table("outbox") + " WHERE id = " + s.ph(1)
+// GetOutboxByKey returns the stored job and its stable ID on an idempotent replay.
+func (s *Store) GetOutboxByKey(ctx context.Context, tenantID, key string) (*store.OutboxJob, error) {
+	return s.getOutboxJob(ctx, s.eq("tenant_id", 1)+" AND "+s.eq("idempotency_key", 2), tenantID, key)
+}
+
+func (s *Store) getOutboxJob(ctx context.Context, where string, args ...any) (*store.OutboxJob, error) {
+	query := "SELECT " + outboxColumns + " FROM " + s.table("outbox") + " WHERE " + where
 	var job store.OutboxJob
-	var payload, status, next, locked, lastError, created string
-	err := s.db.QueryRowContext(ctx, query, id).Scan(
+	var payload, next, created string
+	var locked, lastError stdsql.NullString
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(
 		&job.ID, &job.TenantID, &job.Kind, &job.IdempotencyKey, &payload, &job.Attempts, &job.MaxAttempts,
-		&status, &next, &locked, &lastError, &created)
-	if errors.Is(err, context.Canceled) {
-		return nil, err
+		&job.Status, &next, &locked, &lastError, &created)
+	if errors.Is(err, stdsql.ErrNoRows) {
+		return nil, store.ErrOutboxNotFound
 	}
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "no rows") {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("reading outbox job: %w", err)
 	}
 	job.Payload = json.RawMessage(payload)
-	job.Status = store.OutboxStatus(status)
-	job.NextAttemptAt = parseOutboxTime(next)
-	job.LockedUntil = parseOutboxTime(locked)
-	job.LastError = lastError
-	job.CreatedAt = parseOutboxTime(created)
+	job.LastError = lastError.String
+	job.NextAttemptAt, err = time.Parse(time.RFC3339Nano, next)
+	if err == nil {
+		job.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	}
+	if err == nil && locked.String != "" {
+		job.LockedUntil, err = time.Parse(time.RFC3339Nano, locked.String)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid stored outbox timestamp: %w", err)
+	}
 	return &job, nil
 }
 
-// CompleteOutbox marks a job done. Replaying a done job is a no-op.
+// CompleteOutbox marks a job done by ID. Workers use CompleteOutboxLease.
 func (s *Store) CompleteOutbox(ctx context.Context, id string) error {
-	query := fmt.Sprintf("UPDATE %s SET status = %s, last_error = '' WHERE id = %s",
-		s.table("outbox"), s.ph(1), s.ph(2))
-	_, err := s.db.ExecContext(ctx, query, string(store.OutboxDone), id)
-	return err
+	return s.finishOutbox(ctx, id, 0, time.Time{}, store.OutboxDone, time.Time{}, "")
 }
 
-// FailOutbox records a failed attempt and schedules the next one, or dead-letters it.
-func (s *Store) FailOutbox(ctx context.Context, id string, status store.OutboxStatus, next time.Time, lastError string) error {
-	if len(lastError) > 500 {
-		lastError = lastError[:500]
+// CompleteOutboxLease completes the claimed attempt while its lease is active.
+func (s *Store) CompleteOutboxLease(ctx context.Context, id string, attempt int, now time.Time) error {
+	if attempt <= 0 {
+		return store.ErrOutboxLeaseLost
 	}
-	query := fmt.Sprintf("UPDATE %s SET status = %s, attempts = attempts + 1, next_attempt_at = %s, locked_until = '', last_error = %s WHERE id = %s",
-		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	_, err := s.db.ExecContext(ctx, query, string(status), formatOutboxTime(next), lastError, id)
+	return s.finishOutbox(ctx, id, attempt, now, store.OutboxDone, time.Time{}, "")
+}
+
+// FailOutbox records a failure by ID. Workers use FailOutboxLease.
+func (s *Store) FailOutbox(ctx context.Context, id string, status store.OutboxStatus, next time.Time, lastError string) error {
+	return s.failOutbox(ctx, id, 0, time.Time{}, status, next, lastError)
+}
+
+// FailOutboxLease records a failure for the claimed attempt while its lease is active.
+func (s *Store) FailOutboxLease(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	if attempt <= 0 {
+		return store.ErrOutboxLeaseLost
+	}
+	return s.failOutbox(ctx, id, attempt, now, status, next, lastError)
+}
+
+func (s *Store) failOutbox(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	if status != store.OutboxPending && status != store.OutboxDeadLetter {
+		return errors.New("outbox failure status must be PENDING or DEAD_LETTER")
+	}
+	return s.finishOutbox(ctx, id, attempt, now, status, next, lastError)
+}
+
+func (s *Store) finishOutbox(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	lastError = strings.ToValidUTF8(strings.ReplaceAll(lastError, "\x00", ""), "")
+	if len(lastError) > 128 {
+		lastError = strings.ToValidUTF8(lastError[:128], "")
+	}
+	query := fmt.Sprintf("UPDATE %s SET status = CASE WHEN %s = 'PENDING' AND attempts >= max_attempts THEN 'DEAD_LETTER' ELSE %s END, next_attempt_at = %s, locked_until = '', last_error = %s WHERE %s AND status = %s",
+		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4), s.eq("id", 5), s.ph(6))
+	args := []any{status, status, formatOutboxTime(next), lastError, id, store.OutboxRunning}
+	if attempt > 0 {
+		query += " AND attempts = " + s.ph(7) + " AND locked_until > " + s.ph(8)
+		args = append(args, attempt, formatOutboxTime(now))
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil || attempt == 0 {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err == nil && affected == 0 {
+		return store.ErrOutboxLeaseLost
+	}
 	return err
 }
 
-// ReapOutbox requeues expired leases and dead-letters jobs that exhausted retries.
+// ReapOutbox requeues expired leases and dead-letters exhausted jobs.
 func (s *Store) ReapOutbox(ctx context.Context, now time.Time) (int, error) {
 	stamp := formatOutboxTime(now)
-	dead := fmt.Sprintf("UPDATE %s SET status = %s, locked_until = '' WHERE status = %s AND locked_until < %s AND attempts >= max_attempts",
-		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3))
-	if _, err := s.db.ExecContext(ctx, dead, string(store.OutboxDeadLetter), string(store.OutboxRunning), stamp); err != nil {
-		return 0, fmt.Errorf("dead-lettering outbox jobs: %w", err)
-	}
-	requeue := fmt.Sprintf("UPDATE %s SET status = %s, locked_until = '', next_attempt_at = %s WHERE status = %s AND locked_until < %s AND attempts < max_attempts",
-		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
-	result, err := s.db.ExecContext(ctx, requeue, string(store.OutboxPending), stamp, string(store.OutboxRunning), stamp)
+	query := fmt.Sprintf("UPDATE %s SET status = CASE WHEN attempts >= max_attempts THEN %s ELSE %s END, locked_until = '', next_attempt_at = %s, last_error = 'outbox lease expired' WHERE status = %s AND (locked_until <= %s OR locked_until IS NULL)",
+		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4), s.ph(5))
+	result, err := s.db.ExecContext(ctx, query, store.OutboxDeadLetter, store.OutboxPending, stamp,
+		store.OutboxRunning, stamp)
 	if err != nil {
-		return 0, fmt.Errorf("requeueing outbox jobs: %w", err)
+		return 0, fmt.Errorf("reaping outbox jobs: %w", err)
 	}
 	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return int(count), nil
+	return int(count), err
 }

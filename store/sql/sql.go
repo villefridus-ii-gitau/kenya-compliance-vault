@@ -213,7 +213,7 @@ func (s *Store) DB() *stdsql.DB { return s.rawDB }
 
 // InTx runs fn against a clone of this Store bound to one database transaction.
 // The commit is aborted on error or panic. Nested transactions are rejected.
-func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) (err error) {
+func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) error {
 	if s.rawDB == nil {
 		return errors.New("cannot start a transaction from a transactional store")
 	}
@@ -221,23 +221,15 @@ func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) (err error
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
-	defer func() {
-		if p := recover(); p != nil {
-			_ = tx.Rollback()
-			panic(p)
-		}
-		if err != nil {
-			_ = tx.Rollback()
-			return
-		}
-		err = tx.Commit()
-	}()
+	defer tx.Rollback()
 	clone := *s
 	clone.db = tx
 	clone.rawDB = nil
 	clone.ownsDB = false
-	err = fn(&clone)
-	return err
+	if err := fn(&clone); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DriverInfo() string {
@@ -348,7 +340,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, seq BIGINT NOT NULL, tenant_id %s, payload %s NOT NULL)`,
 			s.table("audit_log"), idCol, auditTenantType, bodyCol),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (id %s, tenant_id %s, kind %s, idempotency_key %s, payload %s NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 8, status %s NOT NULL, next_attempt_at %s NOT NULL, locked_until %s, last_error %s, created_at %s NOT NULL)`,
-			s.table("outbox"), idCol, strCol, strCol, strCol, bodyCol, strCol, strCol, strCol, strCol, strCol),
+			s.table("outbox"), idCol, auditTenantType, strCol, auditTenantType, bodyCol, strCol, strCol, strCol, strCol, strCol),
 	}
 
 	for _, ddl := range ddls {
@@ -356,16 +348,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrating compliance table: %w (ddl=%s)", err, ddl)
 		}
 	}
-	if err := s.migrateAuditTenant(ctx); err != nil {
+	if err := s.migrateBinaryIdentifier(ctx, "audit_log", "tenant_id"); err != nil {
 		return err
 	}
 	if err := s.createIndex(ctx, "audit_log", "audit_tenant_seq", "tenant_id, seq", true); err != nil {
+		return err
+	}
+	for _, col := range []string{"tenant_id", "idempotency_key"} {
+		if err := s.migrateBinaryIdentifier(ctx, "outbox", col); err != nil {
+			return err
+		}
+	}
+	if err := s.normalizeOutboxTimes(ctx); err != nil {
 		return err
 	}
 	if err := s.createIndex(ctx, "outbox", "outbox_idem", "tenant_id, idempotency_key", true); err != nil {
 		return err
 	}
 	if err := s.createIndex(ctx, "outbox", "outbox_claim", "status, next_attempt_at", false); err != nil {
+		return err
+	}
+	if err := s.createIndex(ctx, "outbox", "outbox_lease", "status, locked_until", false); err != nil {
 		return err
 	}
 	for _, table := range []string{"documents", "envelopes", "consents", "dsar_requests", "breaches", "transfers", "retention_policies", "licenses"} {
@@ -386,22 +389,22 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) migrateAuditTenant(ctx context.Context) error {
+func (s *Store) migrateBinaryIdentifier(ctx context.Context, table, column string) error {
 	if s.opts.Dialect != DialectMySQL {
 		return nil
 	}
-	const lookup = "SELECT data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND column_name = 'tenant_id'"
+	const lookup = "SELECT data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(?, ''), DATABASE()) AND table_name = ? AND column_name = ?"
 	var kind string
 	var length int
-	err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, s.opts.TablePrefix+"audit_log").Scan(&kind, &length)
+	err := s.db.QueryRowContext(ctx, lookup, s.opts.SchemaName, s.opts.TablePrefix+table, column).Scan(&kind, &length)
 	if err != nil {
-		return fmt.Errorf("inspecting audit tenant column: %w", err)
+		return fmt.Errorf("inspecting %s.%s: %w", table, column, err)
 	}
 	if kind == "varbinary" && length >= 512 {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table("audit_log")+" MODIFY COLUMN tenant_id VARBINARY(512)"); err != nil {
-		return fmt.Errorf("migrating audit tenant column: %w", err)
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table(table)+" MODIFY COLUMN "+s.quoteIdent(column)+" VARBINARY(512)"); err != nil {
+		return fmt.Errorf("migrating %s.%s: %w", table, column, err)
 	}
 	return nil
 }

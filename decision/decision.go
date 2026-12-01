@@ -2,13 +2,13 @@
 //
 // Every gate must pass. A gate error, a missing verifier, or an expired
 // attestation denies the operation and records a machine-readable reason;
-// results are never collapsed into a fuzzy score. This mirrors the safety
-// model of a hardware-backed verifier factory without requiring MicroVMs.
+// results retain individual gate outcomes and machine-readable reasons.
 package decision
 
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -42,6 +42,7 @@ type Reason struct {
 // stay in the vault; only the claim name, issuer and reference are recorded.
 type Attestation struct {
 	Kind        string
+	TenantID    string
 	Issuer      string
 	Reference   string
 	SubjectID   string
@@ -72,6 +73,9 @@ type GateFunc struct {
 
 func (g GateFunc) Name() string { return g.NameValue }
 func (g GateFunc) Evaluate(ctx context.Context, in Input) (bool, []Reason, error) {
+	if g.Fn == nil {
+		return false, nil, errors.New("decision gate has no verifier")
+	}
 	return g.Fn(ctx, in)
 }
 
@@ -119,23 +123,37 @@ func New(gates ...Gate) (*Engine, error) {
 
 // Decide runs every gate. A gate error or a failed gate denies the operation.
 func (e *Engine) Decide(ctx context.Context, in Input) Result {
+	now := time.Now
+	if e != nil && e.now != nil {
+		now = e.now
+	}
 	result := Result{
 		Outcome:     Denied,
 		Operation:   in.Operation,
 		TenantID:    in.TenantID,
 		SubjectID:   in.SubjectID,
-		Gates:       make([]GateResult, 0, len(e.gates)),
-		EvaluatedAt: e.now(),
+		Gates:       []GateResult{},
+		EvaluatedAt: now().UTC(),
 	}
-	allPassed := len(e.gates) > 0
+	if e == nil || len(e.gates) == 0 {
+		result.Reasons = []Reason{{Code: "NO_GATES", Severity: SeverityCritical, Message: "no decision gates are configured"}}
+		return result
+	}
+	allPassed := true
 	for _, gate := range e.gates {
+		if ctx.Err() != nil {
+			result.Reasons = append(result.Reasons, Reason{
+				Code: "DECISION_CANCELLED", Severity: SeverityHigh, Message: "decision was cancelled",
+			})
+			return result
+		}
 		passed, reasons, err := gate.Evaluate(ctx, in)
 		if err != nil {
 			passed = false
-			reasons = append(reasons, Reason{
+			reasons = []Reason{{
 				Code: "GATE_ERROR", Severity: SeverityCritical,
-				Message: gate.Name() + ": " + err.Error(),
-			})
+				Message: gate.Name() + " could not evaluate evidence",
+			}}
 		}
 		if !passed && len(reasons) == 0 {
 			reasons = []Reason{{Code: "GATE_FAILED", Severity: SeverityHigh, Message: gate.Name() + " did not pass"}}
@@ -146,7 +164,11 @@ func (e *Engine) Decide(ctx context.Context, in Input) Result {
 			allPassed = false
 		}
 	}
-	if allPassed {
+	if ctx.Err() != nil {
+		result.Reasons = append(result.Reasons, Reason{
+			Code: "DECISION_CANCELLED", Severity: SeverityHigh, Message: "decision was cancelled",
+		})
+	} else if allPassed {
 		result.Outcome = Approved
 	}
 	return result
@@ -172,37 +194,45 @@ func (g *EvidenceGate) Name() string { return g.name }
 
 // Evaluate implements Gate.
 func (g *EvidenceGate) Evaluate(_ context.Context, in Input) (bool, []Reason, error) {
-	if in.TenantID == "" || in.SubjectID == "" {
+	if strings.TrimSpace(in.TenantID) == "" || strings.TrimSpace(in.SubjectID) == "" {
 		return false, []Reason{{Code: "MISSING_IDENTITY", Severity: SeverityCritical,
 			Message: "tenant and subject must be bound"}}, nil
 	}
 	now := g.now()
 	var reasons []Reason
 	for _, kind := range g.required {
+		var rejected []Reason
+		matched := false
 		for _, att := range in.Evidence {
 			if att.Kind != kind {
 				continue
 			}
-			if att.SubjectID != "" && att.SubjectID != in.SubjectID {
-				reasons = append(reasons, Reason{Code: "EVIDENCE_SUBJECT_MISMATCH", Severity: SeverityCritical,
-					Message: kind + " belongs to another subject"})
-				continue
-			}
-			if !att.Valid {
-				reasons = append(reasons, Reason{Code: "EVIDENCE_INVALID", Severity: SeverityHigh,
-					Message: kind + " is not valid"})
-				continue
-			}
-			if !att.ExpiresAt.IsZero() && !now.Before(att.ExpiresAt) {
-				reasons = append(reasons, Reason{Code: "EVIDENCE_EXPIRED", Severity: SeverityHigh,
+			switch {
+			case att.TenantID != in.TenantID:
+				rejected = append(rejected, Reason{Code: "EVIDENCE_TENANT_MISMATCH", Severity: SeverityCritical,
+					Message: kind + " is not bound to this tenant"})
+			case att.SubjectID != in.SubjectID:
+				rejected = append(rejected, Reason{Code: "EVIDENCE_SUBJECT_MISMATCH", Severity: SeverityCritical,
+					Message: kind + " is not bound to this subject"})
+			case !att.Valid || strings.TrimSpace(att.Issuer) == "" || strings.TrimSpace(att.Reference) == "" || att.CollectedAt.After(now):
+				rejected = append(rejected, Reason{Code: "EVIDENCE_INVALID", Severity: SeverityHigh,
+					Message: kind + " has invalid evidence metadata"})
+			case !att.ExpiresAt.IsZero() && !now.Before(att.ExpiresAt):
+				rejected = append(rejected, Reason{Code: "EVIDENCE_EXPIRED", Severity: SeverityHigh,
 					Message: kind + " expired"})
-				continue
+			default:
+				matched = true
 			}
-			goto nextKind
+			if matched {
+				break
+			}
 		}
-		reasons = append(reasons, Reason{Code: "EVIDENCE_MISSING", Severity: SeverityHigh,
-			Message: kind + " was not supplied"})
-	nextKind:
+		if !matched {
+			if len(rejected) == 0 {
+				rejected = []Reason{{Code: "EVIDENCE_MISSING", Severity: SeverityHigh, Message: kind + " was not supplied"}}
+			}
+			reasons = append(reasons, rejected...)
+		}
 	}
 	return len(reasons) == 0, reasons, nil
 }

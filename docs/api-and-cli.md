@@ -120,6 +120,12 @@ Legal hold returns `200` or `404`. Dispose returns `200`, `400`, or `409` with
 See [E-signatures & SignuDoc](esign-signudoc.md) for full payloads, status codes
 and the token workflow.
 
+With an outbox configured, a successful delivery includes `outbox_job_id`.
+A replay returns the original ID. Standard Webhooks use the signed delivery
+ID as the idempotency key. Reusing that ID with different content returns
+`409`. Legacy HMAC deliveries deduplicate by the exact body. An unavailable
+outbox returns `503` and the envelope transition is rolled back.
+
 ### Consent
 
 | Method | Path | Purpose |
@@ -216,6 +222,14 @@ and a consent ID for the named subject. For `explicit_consent`, supply the
 subject and active consent ID for any outbound transfer. Blocked decisions are
 stored with their reason. [Transfer workflow](odpc-kenya-dpa.md#4-cross-border-transfers-dpa-4849)
 
+When `MountOptions.DecisionEngine` is configured, its result is returned as
+`decision`. A denial returns `422` before the transfer record is written.
+Successful evaluations return `{"transfer":{...},"decision":{...}}`.
+`ResolveTransferEvidence` supplies verified attestations for the authenticated
+tenant and subject. The submitted `consent_id`, `dpia_id` and
+`safeguards_reference` are lookup references. A resolver error returns
+`503` with code `EVIDENCE_UNAVAILABLE`.
+
 ### Retention and licences
 
 | Method | Path | Purpose |
@@ -245,6 +259,15 @@ invalid input: `400`. A non-numeric `days` returns `400`.
 `POST /v1/redact` returns `redacted_payload` and/or `redacted_text`. `payload`
 may be an object, array or scalar. `POST /v1/verify/run` runs the
 end-to-end suite with a fresh in-memory vault. Both use `POST`.
+
+With `MountOptions.Tokenizer`, send `{"tokenize":true,"operation_id":"op-1","text":"..."}`
+to receive `tokenized_text`, `handle` and `tokens`. A response with an empty
+handle has no substitutions to restore. Restore by sending
+`{"restore":true,"operation_id":"op-1","handle":"...","text":"..."}` with the
+same authenticated tenant and actor. Identity comes from `WithIdentity`.
+Text is limited to 64 KiB before and after substitution, with up to 128
+substitutions per tokenization. Expired, unknown and out-of-scope handles
+return `403`. If the vault reaches its live mapping capacity, it returns `429`.
 
 ---
 
