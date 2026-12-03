@@ -31,6 +31,7 @@ func TestMemoryAndLocalEncryptedBlobStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer loc.Close()
 
 	for name, bs := range map[string]storage.BlobStore{"memory": mem, "local": loc} {
 		sha, size, err := bs.Put(ctx, "tenant1/doc_1.pdf", payload)
