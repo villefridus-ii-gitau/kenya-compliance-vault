@@ -3,7 +3,7 @@
 // Importing this package registers the PostgreSQL, MySQL and SQLite drivers, so
 // the most common use needs no other packages:
 //
-//	import cv "github.com/mwangigitau/kenya-compliance-vault"
+//	import cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
 //
 //	v, err := cv.NewMemoryVault()
 //	doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
@@ -24,18 +24,18 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
-	"github.com/mwangigitau/kenya-compliance-vault/audit"
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	"github.com/mwangigitau/kenya-compliance-vault/redaction"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers" // register postgres/mysql/sqlite drivers
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
-	"github.com/mwangigitau/kenya-compliance-vault/verify"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/odpc"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/redaction"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers" // register postgres/mysql/sqlite drivers
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
 
 // Core types. All are aliases of the concrete implementations, so values can

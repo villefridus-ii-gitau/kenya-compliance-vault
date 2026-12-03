@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
 )
 
 type fakeOutbox struct {

@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/storage/local"
-	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/local"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/memory"
 )
 
 func TestMemoryAndLocalEncryptedBlobStores(t *testing.T) {

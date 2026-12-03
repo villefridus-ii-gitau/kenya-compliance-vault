@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/audit"
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/storage/memory"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/memory"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func TestSequentialSigningKICA83BAndSealTamperDetection(t *testing.T) {

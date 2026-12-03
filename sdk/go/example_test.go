@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"net/http"
 
-	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
-	"github.com/mwangigitau/kenya-compliance-vault/verify"
+	sdk "github.com/villefridus-ii-gitau/kenya-compliance-vault/sdk/go"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
 
 // NewVerifierOptionsForTest helper keeps test setup compact.

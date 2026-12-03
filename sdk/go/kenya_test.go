@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
+	sdk "github.com/villefridus-ii-gitau/kenya-compliance-vault/sdk/go"
 )
 
 func TestSDKFacadeAndMount(t *testing.T) {

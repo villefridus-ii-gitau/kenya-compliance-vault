@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/values"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 const redactedMarker = "[REDACTED]"

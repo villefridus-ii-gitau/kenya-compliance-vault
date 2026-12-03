@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 
-	cv "github.com/mwangigitau/kenya-compliance-vault"
+	cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
 )
 
 func main() {

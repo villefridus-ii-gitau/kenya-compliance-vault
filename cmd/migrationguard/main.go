@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mwangigitau/kenya-compliance-vault/internal/migrationguard"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/internal/migrationguard"
 )
 
 func main() {

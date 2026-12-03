@@ -14,22 +14,22 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
 )
 
 // BlobStore persists encrypted or plaintext blobs under RootDir on local disk.
 // All filesystem access is confined to RootDir, including symlink targets.
 type BlobStore struct {
-	RootDir string
-	root    *os.Root
-	aesKey  []byte
-	close   sync.Once
+	RootDir  string
+	root     *os.Root
+	aesKey   []byte
+	close    sync.Once
 	closeErr error
 }
 
 const blobMagic = "KCVB\x00\x01"
-const digestSize = 64 // lowercase hex SHA-256
+const digestSize = 64              // lowercase hex SHA-256
 const encryptionOverhead = 12 + 16 // AES-GCM nonce and authentication tag
 const headerSize = len(blobMagic) + digestSize
 

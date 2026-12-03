@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/audit"
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/values"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 // disposalActionAliases keeps a misspelled disposal method from turning a

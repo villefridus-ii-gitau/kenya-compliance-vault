@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
 )
 
 func TestHashChainedAuditAndTamperDetection(t *testing.T) {

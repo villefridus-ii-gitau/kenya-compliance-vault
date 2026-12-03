@@ -14,7 +14,7 @@ a running HTTP server, and a first signed contract link.
 ## 2. Add the library to your Go project
 
 ```bash
-go get github.com/mwangigitau/kenya-compliance-vault
+go get github.com/villefridus-ii-gitau/kenya-compliance-vault
 ```
 
 For a deployed consumer, pin the module to the tag or commit you tested.
@@ -23,7 +23,7 @@ Import the module root. It registers the Postgres, MySQL and SQLite drivers, so
 you do not need to import sub-packages just to connect:
 
 ```go
-import cv "github.com/mwangigitau/kenya-compliance-vault"
+import cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
 ```
 
 ## 3. Create your first vault (in memory)
@@ -35,7 +35,7 @@ import (
     "context"
     "fmt"
 
-    cv "github.com/mwangigitau/kenya-compliance-vault"
+    cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
 )
 
 func main() {

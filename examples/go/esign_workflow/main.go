@@ -13,11 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	sdk "github.com/villefridus-ii-gitau/kenya-compliance-vault/sdk/go"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 )
 
 func main() {

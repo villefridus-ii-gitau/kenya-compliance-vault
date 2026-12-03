@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
 )
 
 type blobEntry struct {

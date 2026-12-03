@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 )
 
 func newTestVault() (*vault.ComplianceVault, error) {

@@ -4,15 +4,15 @@ package sdk
 import (
 	"net/http"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	"github.com/mwangigitau/kenya-compliance-vault/routes"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
-	"github.com/mwangigitau/kenya-compliance-vault/verify"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/odpc"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/routes"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
 
 type Vault = vault.ComplianceVault

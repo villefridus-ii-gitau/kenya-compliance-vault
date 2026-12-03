@@ -11,16 +11,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/decision"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	"github.com/mwangigitau/kenya-compliance-vault/redaction"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/decision"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/odpc"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/redaction"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 )
 
 func wiredServer(t *testing.T) (http.Handler, *vault.ComplianceVault, api.MountOptions, func()) {

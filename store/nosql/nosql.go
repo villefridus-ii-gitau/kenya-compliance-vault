@@ -10,7 +10,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
 )
 
 // CollectionStore abstracts any document/key-value backend storing JSON documents.

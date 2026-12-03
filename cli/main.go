@@ -22,12 +22,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
-	"github.com/mwangigitau/kenya-compliance-vault/routes"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
-	"github.com/mwangigitau/kenya-compliance-vault/verify"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/routes"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
 
 func main() {

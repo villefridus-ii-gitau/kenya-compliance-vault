@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/values"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 // Dialect selects SQL quoting, placeholder, and DDL conventions.

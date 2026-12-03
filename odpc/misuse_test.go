@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/audit"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
-	"github.com/mwangigitau/kenya-compliance-vault/values"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 func misuseServices() (*ConsentService, *DSARService, *BreachService, *TransferService, *RetentionService, store.Store) {

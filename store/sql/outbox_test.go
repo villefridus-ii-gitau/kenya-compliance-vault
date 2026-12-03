@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
-	_ "github.com/mwangigitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
+	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers"
 )
 
 func newOutboxTestStore(t *testing.T) *Store {

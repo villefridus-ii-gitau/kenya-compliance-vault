@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
 )
 
 // TestEveryCatalogEndpointResponds walks the published route catalog and

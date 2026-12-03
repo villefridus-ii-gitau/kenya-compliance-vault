@@ -8,7 +8,7 @@ headers. Use HTTPS for deployed clients and pass the final endpoint URL.
 
 You have two Go entry points:
 
-1. **Module root** (`cv "github.com/mwangigitau/kenya-compliance-vault"`) —
+1. **Module root** (`cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"`) —
    the recommended, highest-level facade. It registers SQL drivers and re-exports
    types/errors.
 2. **`sdk/go`** — a second facade for vault construction and HTTP mounting.
@@ -16,7 +16,7 @@ You have two Go entry points:
 ### Module root quick reference
 
 ```go
-import cv "github.com/mwangigitau/kenya-compliance-vault"
+import cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
 ```
 
 | Function | Purpose |
@@ -64,7 +64,7 @@ covered by `values/values_test.go`, `vault/misuse_test.go` and friends.
 ### `sdk/go`
 
 ```go
-import sdk "github.com/mwangigitau/kenya-compliance-vault/sdk/go"
+import sdk "github.com/villefridus-ii-gitau/kenya-compliance-vault/sdk/go"
 
 v, err := sdk.NewVault(sdk.Config{
     SharedSQLDB: hostDB,

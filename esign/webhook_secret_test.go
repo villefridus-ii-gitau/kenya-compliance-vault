@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/audit"
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
 )
 
 func TestWebhookRequiresConfiguredSecret(t *testing.T) {

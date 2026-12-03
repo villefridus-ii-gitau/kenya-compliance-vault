@@ -1,4 +1,4 @@
-module github.com/mwangigitau/kenya-compliance-vault
+module github.com/villefridus-ii-gitau/kenya-compliance-vault
 
 go 1.26.0
 

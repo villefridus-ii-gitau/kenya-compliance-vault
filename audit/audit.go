@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/redaction"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/redaction"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
 )
 
 // Event describes an auditable compliance action before redaction and hashing.

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/api"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/api"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 )
 
 func TestOversizedRequestBodyRejected(t *testing.T) {

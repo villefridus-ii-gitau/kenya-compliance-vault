@@ -19,16 +19,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/decision"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	"github.com/mwangigitau/kenya-compliance-vault/redaction"
-	"github.com/mwangigitau/kenya-compliance-vault/routes"
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	"github.com/mwangigitau/kenya-compliance-vault/ui"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
-	"github.com/mwangigitau/kenya-compliance-vault/verify"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/decision"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/odpc"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/redaction"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/routes"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/ui"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
 
 // MountOptions configures mounting the Kenya Compliance Vault API onto a host *http.ServeMux.

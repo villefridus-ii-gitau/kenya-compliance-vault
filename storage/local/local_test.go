@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/storage"
-	"github.com/mwangigitau/kenya-compliance-vault/storage/local"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/local"
 )
 
 func TestCorruptDigestFailsClosed(t *testing.T) {

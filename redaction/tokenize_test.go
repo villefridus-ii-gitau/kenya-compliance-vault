@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
 )
 
 func testTokenizer(t *testing.T, ttl time.Duration) *Tokenizer {

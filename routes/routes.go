@@ -8,7 +8,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/mwangigitau/kenya-compliance-vault/values"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 var routeCategoryAliases = map[string]string{

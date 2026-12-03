@@ -14,11 +14,11 @@ import (
 	"os"
 	"path/filepath"
 
-	cv "github.com/mwangigitau/kenya-compliance-vault"
-	"github.com/mwangigitau/kenya-compliance-vault/esign"
-	"github.com/mwangigitau/kenya-compliance-vault/odpc"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
-	sqlstore "github.com/mwangigitau/kenya-compliance-vault/store/sql"
+	cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/esign"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/odpc"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
 )
 
 func main() {

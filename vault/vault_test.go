@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
-	"github.com/mwangigitau/kenya-compliance-vault/vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 )
 
 func TestInvalidEncryptionKeyRejected(t *testing.T) {

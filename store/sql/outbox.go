@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/mwangigitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
 )
 
 // The fixed width keeps SQL text ordering chronological, including when one

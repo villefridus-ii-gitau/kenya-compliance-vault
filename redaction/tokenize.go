@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mwangigitau/kenya-compliance-vault/crypto"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
 )
 
 var (
