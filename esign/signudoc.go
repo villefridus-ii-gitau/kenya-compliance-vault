@@ -126,6 +126,7 @@ func (c *SignuDocClient) SendToSignuDoc(
 	fields []store.SignatureField,
 	createdBy string,
 ) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
 	if c == nil || c.store == nil {
 		return nil, fmt.Errorf("SignuDoc client has no store configured")
 	}
@@ -371,6 +372,10 @@ func signuDocDispatchPayload(title string, signers []store.Signer, fields []stor
 
 // VerifyAndIngestWebhook accepts the legacy raw-body HMAC format for custom integrations.
 func (c *SignuDocClient) VerifyAndIngestWebhook(ctx context.Context, signatureHeader string, body []byte) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if c == nil {
+		return nil, store.ErrNotConfigured
+	}
 	delivery, err := c.verifyLegacyWebhook(signatureHeader, body)
 	if err != nil {
 		return nil, err
@@ -410,6 +415,10 @@ func (c *SignuDocClient) verifyLegacyWebhook(signatureHeader string, body []byte
 // A verified webhook.test message returns nil, nil. A legacy secret selects
 // the raw-body HMAC protocol for custom providers.
 func (c *SignuDocClient) VerifyAndIngestWebhookDelivery(ctx context.Context, headers http.Header, body []byte) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if c == nil {
+		return nil, store.ErrNotConfigured
+	}
 	delivery, err := c.verifyWebhookDelivery(headers, body)
 	if err != nil || delivery == nil {
 		return nil, err

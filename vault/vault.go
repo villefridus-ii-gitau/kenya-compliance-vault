@@ -118,6 +118,26 @@ type ComplianceVault struct {
 	ownsBlobs bool // true when New created the BlobStore (and should close it)
 }
 
+// safeCtx substitutes a background context for a nil one: passing a nil
+// context is a common caller mistake and context.WithTimeout/WithoutCancel
+// and ctx.Err() all panic on a nil parent instead of returning an error.
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// configured reports whether the vault receiver and its essential backends
+// are usable, so a zero-value or partially-built ComplianceVault fails with
+// a readable error instead of a nil-interface panic.
+func (v *ComplianceVault) configured() error {
+	if v == nil || isNil(v.Store) || isNil(v.Blobs) {
+		return store.ErrNotConfigured
+	}
+	return nil
+}
+
 // New initializes a ComplianceVault from cfg, migrating schemas if AutoMigrate is true.
 func New(cfg Config) (*ComplianceVault, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -127,6 +147,7 @@ func New(cfg Config) (*ComplianceVault, error) {
 
 // NewContext initializes the vault, using ctx for database startup and migrations.
 func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
+	ctx = safeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -291,15 +312,18 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 // the vault created it, the blob store's directory handle. It is safe in shared
 // DB mode (a caller-supplied *sql.DB or BlobStore is never closed here).
 func (v *ComplianceVault) Close() error {
+	if v == nil {
+		return nil
+	}
 	var errs []error
-	if v.ownsBlobs && v.Blobs != nil {
+	if v.ownsBlobs && !isNil(v.Blobs) {
 		if c, ok := v.Blobs.(interface{ Close() error }); ok {
 			if err := c.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 	}
-	if v.Store != nil {
+	if !isNil(v.Store) {
 		if err := v.Store.Close(); err != nil {
 			errs = append(errs, err)
 		}
@@ -310,6 +334,10 @@ func (v *ComplianceVault) Close() error {
 // UploadDocument encrypts req.Data at rest, computes SHA-256, applies retention
 // schedule if configured, persists metadata, and appends an audit entry.
 func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocumentRequest) (*store.Document, error) {
+	ctx = safeCtx(ctx)
+	if err := v.configured(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(req.FileName) == "" || len(req.Data) == 0 {
 		return nil, fmt.Errorf("file_name and non-empty data are required")
 	}
@@ -400,6 +428,10 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 
 // DownloadDocument retrieves and verifies the decrypted bytes of a vaulted document.
 func (v *ComplianceVault) DownloadDocument(ctx context.Context, tenantID, docID, actorID string) (*store.Document, []byte, error) {
+	ctx = safeCtx(ctx)
+	if err := v.configured(); err != nil {
+		return nil, nil, err
+	}
 	doc, err := v.Store.GetDocument(ctx, tenantID, docID)
 	if err != nil {
 		return nil, nil, err

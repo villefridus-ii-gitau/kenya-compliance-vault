@@ -45,6 +45,10 @@ func NewDSARService(st store.Store, aud *audit.Logger) *DSARService {
 // Submit registers a DSAR and sets its fulfillment deadline under regulations 7–12
 // of the Data Protection (General) Regulations, 2021.
 func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store.DSARRequest, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(req.SubjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
 	}
@@ -98,6 +102,10 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 
 // Complete marks a DSAR as fulfilled with a response summary and optional export payload.
 func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string, exportPayload map[string]any, actorID string) (*store.DSARRequest, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	rec, err := s.store.GetDSAR(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
@@ -122,6 +130,10 @@ func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string
 
 // Reject marks a DSAR as rejected with a statutory justification (DPA §26 / Reg. 12).
 func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID string) (*store.DSARRequest, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(reason) == "" {
 		return nil, fmt.Errorf("rejection reason is required under ODPC regulations")
 	}
@@ -149,6 +161,10 @@ func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID 
 // BuildPortabilityExport generates a structured, machine-readable JSON data
 // portability package for subjectID (Kenya DPA §38 / General Regulations).
 func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subjectID string) (map[string]any, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(subjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
 	}
@@ -178,6 +194,10 @@ func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subj
 
 // ListOverdue returns open DSARs whose statutory DueAt deadline has passed as of now.
 func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time.Time) ([]*store.DSARRequest, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	all, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
 	if err != nil {
 		return nil, err
@@ -193,5 +213,9 @@ func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time
 
 // List returns DSAR records matching f.
 func (s *DSARService) List(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	return s.store.ListDSARs(ctx, f)
 }

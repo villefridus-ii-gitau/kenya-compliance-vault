@@ -19,6 +19,9 @@ type identity struct {
 // WithIdentity binds a request to the tenant and actor authenticated by the host.
 // Call it from middleware after authorizing the caller for the requested operation.
 func WithIdentity(ctx context.Context, tenantID, actorID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, identityKey{}, identity{tenantID: tenantID, actorID: actorID})
 }
 

@@ -55,6 +55,12 @@ func isOutboxUniqueViolation(err error) bool {
 
 // EnqueueOutbox inserts a durable job and rejects duplicate keys.
 func (s *Store) EnqueueOutbox(ctx context.Context, job *store.OutboxJob) error {
+	if job == nil {
+		return fmt.Errorf("outbox job is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if job == nil || strings.TrimSpace(job.ID) == "" || strings.TrimSpace(job.Kind) == "" {
 		return errors.New("outbox job requires id and kind")
 	}
@@ -111,6 +117,9 @@ func placeholders(n int, ph func(int) string) string {
 // ClaimOutbox leases due jobs. Every claim increments the attempt number,
 // which fences a worker after its lease has been reaped or replaced.
 func (s *Store) ClaimOutbox(ctx context.Context, tenantID string, now time.Time, lease time.Duration, limit int) ([]*store.OutboxJob, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	if lease <= 0 {
 		return nil, errors.New("outbox lease must be positive")
 	}
@@ -179,6 +188,9 @@ func (s *Store) ClaimOutbox(ctx context.Context, tenantID string, now time.Time,
 
 // GetOutboxByKey returns the stored job and its stable ID on an idempotent replay.
 func (s *Store) GetOutboxByKey(ctx context.Context, tenantID, key string) (*store.OutboxJob, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.getOutboxJob(ctx, s.eq("tenant_id", 1)+" AND "+s.eq("idempotency_key", 2), tenantID, key)
 }
 
@@ -213,11 +225,17 @@ func (s *Store) getOutboxJob(ctx context.Context, where string, args ...any) (*s
 
 // CompleteOutbox marks a job done by ID. Workers use CompleteOutboxLease.
 func (s *Store) CompleteOutbox(ctx context.Context, id string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.finishOutbox(ctx, id, 0, time.Time{}, store.OutboxDone, time.Time{}, "")
 }
 
 // CompleteOutboxLease completes the claimed attempt while its lease is active.
 func (s *Store) CompleteOutboxLease(ctx context.Context, id string, attempt int, now time.Time) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if attempt <= 0 {
 		return store.ErrOutboxLeaseLost
 	}
@@ -226,11 +244,17 @@ func (s *Store) CompleteOutboxLease(ctx context.Context, id string, attempt int,
 
 // FailOutbox records a failure by ID. Workers use FailOutboxLease.
 func (s *Store) FailOutbox(ctx context.Context, id string, status store.OutboxStatus, next time.Time, lastError string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.failOutbox(ctx, id, 0, time.Time{}, status, next, lastError)
 }
 
 // FailOutboxLease records a failure for the claimed attempt while its lease is active.
 func (s *Store) FailOutboxLease(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if attempt <= 0 {
 		return store.ErrOutboxLeaseLost
 	}
@@ -269,6 +293,9 @@ func (s *Store) finishOutbox(ctx context.Context, id string, attempt int, now ti
 
 // ReapOutbox requeues expired leases and dead-letters exhausted jobs.
 func (s *Store) ReapOutbox(ctx context.Context, now time.Time) (int, error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
 	stamp := formatOutboxTime(now)
 	query := fmt.Sprintf("UPDATE %s SET status = CASE WHEN attempts >= max_attempts THEN %s ELSE %s END, locked_until = '', next_attempt_at = %s, last_error = 'outbox lease expired' WHERE status = %s AND (locked_until <= %s OR locked_until IS NULL)",
 		s.table("outbox"), s.ph(1), s.ph(2), s.ph(3), s.ph(4), s.ph(5))

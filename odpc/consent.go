@@ -37,6 +37,16 @@ var (
 // data of a child requires verifiable consent from a parent or legal guardian.
 var ErrGuardianConsentRequired = errors.New("minor consent requires guardian_id, guardian_name, and guardian_relation (Kenya DPA §33)")
 
+// safeCtx substitutes a background context for a nil one so a nil-context
+// caller mistake yields normal operation (or a backend error) rather than a
+// panic from ctx.Err()/context.WithTimeout on a nil parent.
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // GrantConsentRequest describes a free, specific, informed consent capture event.
 type GrantConsentRequest struct {
 	TenantID         string         `json:"tenant_id"`
@@ -72,6 +82,10 @@ func NewConsentService(st store.Store, aud *audit.Logger) *ConsentService {
 
 // Grant records an explicit affirmative consent under Kenya DPA Sections 32 & 33.
 func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*store.ConsentRecord, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(req.SubjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
 	}
@@ -167,6 +181,10 @@ func (s *ConsentService) Grant(ctx context.Context, req GrantConsentRequest) (*s
 
 // Withdraw revokes a previously granted consent (DPA §32 right to withdraw at any time).
 func (s *ConsentService) Withdraw(ctx context.Context, tenantID, consentID, actorID string) (*store.ConsentRecord, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	rec, err := s.store.GetConsent(ctx, tenantID, consentID)
 	if err != nil {
 		return nil, err
@@ -192,6 +210,10 @@ func (s *ConsentService) Withdraw(ctx context.Context, tenantID, consentID, acto
 
 // HasValidConsent reports whether subjectID currently has active, unexpired consent for purpose.
 func (s *ConsentService) HasValidConsent(ctx context.Context, tenantID, subjectID, purpose string) (bool, *store.ConsentRecord, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return false, nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(subjectID) == "" || strings.TrimSpace(purpose) == "" {
 		return false, nil, fmt.Errorf("subject_id and purpose are required")
 	}
@@ -221,5 +243,9 @@ func consentActiveAt(rec *store.ConsentRecord, now time.Time) bool {
 
 // List returns consent records matching f.
 func (s *ConsentService) List(ctx context.Context, f store.Filter) ([]*store.ConsentRecord, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	return s.store.ListConsents(ctx, f)
 }

@@ -42,6 +42,9 @@ func NewBlobStore(aesKey []byte) (*BlobStore, error) {
 
 // Put stores data (encrypting if configured) and returns its plaintext SHA-256 and size.
 func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int64, error) {
+	if s == nil {
+		return "", 0, fmt.Errorf("blob store is not configured")
+	}
 	if strings.TrimSpace(key) == "" {
 		return "", 0, fmt.Errorf("invalid empty blob key")
 	}
@@ -60,6 +63,9 @@ func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int
 		stored = append([]byte(nil), data...)
 	}
 	s.mu.Lock()
+	if s.blobs == nil {
+		s.blobs = make(map[string]blobEntry)
+	}
 	s.blobs[key] = blobEntry{ciphertext: stored, plainSHA: plainSHA}
 	s.mu.Unlock()
 	return plainSHA, int64(len(data)), nil
@@ -67,6 +73,9 @@ func (s *BlobStore) Put(_ context.Context, key string, data []byte) (string, int
 
 // Get retrieves, decrypts (if encrypted), and SHA-256 verifies the blob for key.
 func (s *BlobStore) Get(_ context.Context, key string) ([]byte, error) {
+	if s == nil {
+		return nil, fmt.Errorf("blob store is not configured")
+	}
 	s.mu.RLock()
 	entry, ok := s.blobs[key]
 	s.mu.RUnlock()
@@ -92,6 +101,9 @@ func (s *BlobStore) Get(_ context.Context, key string) ([]byte, error) {
 
 // Delete removes the blob for key.
 func (s *BlobStore) Delete(_ context.Context, key string) error {
+	if s == nil {
+		return fmt.Errorf("blob store is not configured")
+	}
 	s.mu.Lock()
 	delete(s.blobs, key)
 	s.mu.Unlock()
@@ -100,6 +112,9 @@ func (s *BlobStore) Delete(_ context.Context, key string) error {
 
 // Exists reports whether key is stored.
 func (s *BlobStore) Exists(_ context.Context, key string) (bool, error) {
+	if s == nil {
+		return false, fmt.Errorf("blob store is not configured")
+	}
 	s.mu.RLock()
 	_, ok := s.blobs[key]
 	s.mu.RUnlock()

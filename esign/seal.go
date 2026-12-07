@@ -65,6 +65,10 @@ func (e *Engine) buildSeal(ctx context.Context, env *store.Envelope) (*store.Cry
 // VerifySeal re-reads the encrypted document blob, recomputes the signing transcript
 // hash, and verifies the Ed25519 signature to detect any post-signing tampering.
 func (e *Engine) VerifySeal(ctx context.Context, tenantID, envelopeID string) (*SealVerification, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
@@ -123,6 +127,10 @@ func (e *Engine) verifySeal(ctx context.Context, env *store.Envelope) *SealVerif
 
 // GetCertificate returns a KICA §83P completion certificate summarizing the sealed envelope.
 func (e *Engine) GetCertificate(ctx context.Context, tenantID, envelopeID string) (map[string]any, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err

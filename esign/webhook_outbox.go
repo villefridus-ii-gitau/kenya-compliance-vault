@@ -28,6 +28,10 @@ type webhookFollowUp struct {
 // update and follow-up in the same transaction. Identical replays return the
 // original job ID. A webhook.test delivery returns nil and an empty ID.
 func (c *SignuDocClient) VerifyAndEnqueueWebhookDelivery(ctx context.Context, headers http.Header, body []byte) (*store.Envelope, string, error) {
+	ctx = safeCtx(ctx)
+	if c == nil {
+		return nil, "", store.ErrNotConfigured
+	}
 	delivery, err := c.verifyWebhookDelivery(headers, body)
 	if err != nil || delivery == nil {
 		return nil, "", err

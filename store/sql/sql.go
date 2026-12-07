@@ -115,6 +115,38 @@ type dbRunner interface {
 	QueryRowContext(context.Context, string, ...any) *stdsql.Row
 }
 
+// safeCtx substitutes a background context for a nil one: database/sql
+// panics on a nil context instead of returning an error.
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// ctxGuardRunner makes a nil context from any exported Store method safe
+// even though the underlying *sql.DB/*sql.Tx would panic on it.
+type ctxGuardRunner struct{ dbRunner }
+
+func (g ctxGuardRunner) ExecContext(ctx context.Context, q string, args ...any) (stdsql.Result, error) {
+	return g.dbRunner.ExecContext(safeCtx(ctx), q, args...)
+}
+func (g ctxGuardRunner) QueryContext(ctx context.Context, q string, args ...any) (*stdsql.Rows, error) {
+	return g.dbRunner.QueryContext(safeCtx(ctx), q, args...)
+}
+func (g ctxGuardRunner) QueryRowContext(ctx context.Context, q string, args ...any) *stdsql.Row {
+	return g.dbRunner.QueryRowContext(safeCtx(ctx), q, args...)
+}
+
+// ready reports whether this Store is usable, so a nil or zero-value Store
+// fails with ErrNotConfigured instead of a nil-interface panic.
+func (s *Store) ready() error {
+	if s == nil || s.db == nil {
+		return store.ErrNotConfigured
+	}
+	return nil
+}
+
 type Store struct {
 	db     dbRunner
 	rawDB  *stdsql.DB
@@ -156,7 +188,7 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, rawDB: db, opts: cleanOpts, ownsDB: false}, nil
+	return &Store{db: ctxGuardRunner{db}, rawDB: db, opts: cleanOpts, ownsDB: false}, nil
 }
 
 // Open opens a dedicated compliance database connection and pings it.
@@ -169,8 +201,22 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 
 // OpenContext opens and pings a dedicated compliance database using ctx.
 func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options) (*Store, error) {
+	ctx = safeCtx(ctx)
 	if strings.TrimSpace(dsn) == "" {
 		return nil, fmt.Errorf("dsn is required for a dedicated SQL store (use \":memory:\" for an ephemeral SQLite database)")
+	}
+	// A dialect passed positionally used to silently overwrite
+	// Options.Dialect; a conflict between the two is almost certainly a
+	// caller mistake and must be loud, not a silent backend switch.
+	if dialect != "" && opts.Dialect != "" {
+		pos, errPos := NormalizeDialect(string(dialect))
+		opt, errOpt := NormalizeDialect(string(opts.Dialect))
+		if errPos == nil && errOpt == nil && pos != opt {
+			return nil, fmt.Errorf("conflicting SQL dialects: argument %q vs Options.Dialect %q", pos, opt)
+		}
+	}
+	if dialect == "" {
+		dialect = opts.Dialect
 	}
 	opts.Dialect = dialect
 	cleanOpts, err := normalizeOptions(opts)
@@ -204,18 +250,27 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 		_ = db.Close()
 		return nil, fmt.Errorf("connecting to %s db: %w", cleanOpts.Dialect, err)
 	}
-	return &Store{db: db, rawDB: db, opts: cleanOpts, ownsDB: true}, nil
+	return &Store{db: ctxGuardRunner{db}, rawDB: db, opts: cleanOpts, ownsDB: true}, nil
 }
 
 // DB exposes the underlying *sql.DB (useful when running inspection queries).
 // It is nil for a transactional Store clone.
-func (s *Store) DB() *stdsql.DB { return s.rawDB }
+func (s *Store) DB() *stdsql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.rawDB
+}
 
 // InTx runs fn against a clone of this Store bound to one database transaction.
 // The commit is aborted on error or panic. Nested transactions are rejected.
 func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) error {
-	if s.rawDB == nil {
+	ctx = safeCtx(ctx)
+	if s == nil || s.rawDB == nil {
 		return errors.New("cannot start a transaction from a transactional store")
+	}
+	if fn == nil {
+		return fmt.Errorf("transaction function is required")
 	}
 	tx, err := s.rawDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -223,7 +278,7 @@ func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) error {
 	}
 	defer tx.Rollback()
 	clone := *s
-	clone.db = tx
+	clone.db = ctxGuardRunner{tx}
 	clone.rawDB = nil
 	clone.ownsDB = false
 	if err := fn(&clone); err != nil {
@@ -233,10 +288,16 @@ func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) error {
 }
 
 func (s *Store) DriverInfo() string {
+	if s == nil {
+		return "sql:unconfigured"
+	}
 	return fmt.Sprintf("sql:%s(prefix=%s,shared=%v)", s.opts.Dialect, s.opts.TablePrefix, !s.ownsDB)
 }
 
 func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
 	if s.ownsDB && s.rawDB != nil {
 		return s.rawDB.Close()
 	}
@@ -300,6 +361,9 @@ func (s *Store) bodyType() string {
 
 // Migrate creates all prefixed compliance vault tables if they do not exist.
 func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	switch s.opts.Dialect {
 	case DialectSQLServer, DialectOracle:
 		return fmt.Errorf("automatic migration is unavailable for %s", s.opts.Dialect)
@@ -455,6 +519,9 @@ func (s *Store) createIndex(ctx context.Context, table, name, columns string, un
 // DiscoverTables lists tables visible in the connected database (used to verify
 // shared DB coexistence or dedicated compliance DB isolation).
 func (s *Store) DiscoverTables(ctx context.Context) ([]string, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	var query string
 	var args []any
 	switch s.opts.Dialect {
@@ -628,6 +695,12 @@ func (s *Store) page(limit, offset int) string {
 }
 
 func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
+	if doc == nil {
+		return fmt.Errorf("document is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -636,14 +709,26 @@ func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
 		[]any{doc.ID, doc.TenantID, doc.OwnerID, doc.Category, string(b)})
 }
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.Document](ctx, s, "documents", tenantID, id)
 }
 
 func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
+	if doc == nil {
+		return fmt.Errorf("document is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.replaceVersioned(ctx, "documents", doc.ID, doc.TenantID, doc.Revision, doc, "")
 }
 
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Document, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	addCond := func(col, val string) {
 		if val != "" {
@@ -657,6 +742,12 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Doc
 }
 
 func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
+	if env == nil {
+		return fmt.Errorf("envelope is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(env)
 	if err != nil {
 		return err
@@ -665,12 +756,21 @@ func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
 		[]any{env.ID, env.TenantID, env.ExternalID, string(env.Status), string(b)})
 }
 func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.Envelope, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.Envelope](ctx, s, "envelopes", tenantID, id)
 }
 
 // UpdateEnvelope conditionally replaces a record without changing the schema.
 // The payload comparison also protects against an intervening unversioned save.
 func (s *Store) UpdateEnvelope(ctx context.Context, env *store.Envelope) error {
+	if env == nil {
+		return fmt.Errorf("envelope is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.replaceVersioned(ctx, "envelopes", env.ID, env.TenantID, env.Revision, env, env.Status)
 }
 
@@ -732,6 +832,9 @@ func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) 
 	}
 }
 func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	if f.Status != "" {
 		args = append(args, f.Status)
@@ -741,6 +844,12 @@ func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Env
 }
 
 func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error {
+	if rec == nil {
+		return fmt.Errorf("consent record is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -749,9 +858,15 @@ func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error
 		[]any{rec.ID, rec.TenantID, rec.SubjectID, rec.Purpose, string(rec.Status), string(b)})
 }
 func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.ConsentRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.ConsentRecord](ctx, s, "consents", tenantID, id)
 }
 func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.ConsentRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	for _, pair := range [][2]string{{"subject_id", f.SubjectID}, {"purpose", f.Purpose}, {"status", f.Status}} {
 		if pair[1] != "" {
@@ -763,6 +878,12 @@ func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.Cons
 }
 
 func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
+	if req == nil {
+		return fmt.Errorf("dsar request is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -771,9 +892,15 @@ func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
 		[]any{req.ID, req.TenantID, req.SubjectID, string(req.Status), string(b)})
 }
 func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRequest, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.DSARRequest](ctx, s, "dsar_requests", tenantID, id)
 }
 func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	for _, pair := range [][2]string{{"subject_id", f.SubjectID}, {"status", f.Status}} {
 		if pair[1] != "" {
@@ -785,6 +912,12 @@ func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARReq
 }
 
 func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error {
+	if inc == nil {
+		return fmt.Errorf("breach incident is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(inc)
 	if err != nil {
 		return err
@@ -793,9 +926,15 @@ func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error
 		[]any{inc.ID, inc.TenantID, inc.Status, string(b)})
 }
 func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.BreachIncident, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.BreachIncident](ctx, s, "breaches", tenantID, id)
 }
 func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	if f.Status != "" {
 		args = append(args, f.Status)
@@ -805,6 +944,12 @@ func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.Brea
 }
 
 func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer) error {
+	if tr == nil {
+		return fmt.Errorf("transfer record is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(tr)
 	if err != nil {
 		return err
@@ -813,11 +958,20 @@ func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer)
 		[]any{tr.ID, tr.TenantID, string(b)})
 }
 func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	return listByWhere[store.CrossBorderTransfer](ctx, s, "transfers", conds, args, "id ASC", f)
 }
 
 func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPolicy) error {
+	if pol == nil {
+		return fmt.Errorf("retention policy is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(pol)
 	if err != nil {
 		return err
@@ -826,9 +980,15 @@ func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPol
 		[]any{pol.ID, pol.TenantID, pol.Category, string(b)})
 }
 func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*store.RetentionPolicy, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return getByID[store.RetentionPolicy](ctx, s, "retention_policies", tenantID, id)
 }
 func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*store.RetentionPolicy, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	if f.Category != "" {
 		args = append(args, f.Category)
@@ -838,6 +998,12 @@ func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*s
 }
 
 func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) error {
+	if lic == nil {
+		return fmt.Errorf("compliance license is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(lic)
 	if err != nil {
 		return err
@@ -846,6 +1012,9 @@ func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) e
 		[]any{lic.ID, lic.TenantID, lic.EntityID, lic.Status, string(b)})
 }
 func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.ComplianceLicense, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	for _, pair := range [][2]string{{"entity_id", f.EntityID}, {"status", f.Status}} {
 		if pair[1] != "" {
@@ -857,6 +1026,12 @@ func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.Comp
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if entry == nil {
+		return fmt.Errorf("audit entry is required")
+	}
+	if err := s.ready(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -885,6 +1060,9 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	q := "SELECT payload FROM " + s.table("audit_log") + " WHERE " + s.eq("tenant_id", 1) + " ORDER BY seq DESC" + s.page(1, 0)
 	var raw string
 	err := s.db.QueryRowContext(ctx, q, tenantID).Scan(&raw)
@@ -902,10 +1080,16 @@ func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.Aud
 }
 
 func (s *Store) WalkAudit(ctx context.Context, tenantID string, visit func(*store.AuditEntry) error) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return walkByWhere(ctx, s, "audit_log", []string{s.eq("tenant_id", 1)}, []any{tenantID}, "seq ASC", store.Filter{}, visit)
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	conds, args := s.tenantFilter(f)
 	return listByWhere[store.AuditEntry](ctx, s, "audit_log", conds, args, "seq ASC", f)
 }

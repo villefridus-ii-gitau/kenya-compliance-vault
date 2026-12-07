@@ -83,7 +83,7 @@ type TransactionalOutboxStore interface {
 // TransactionalOutbox returns the primary store that owns both records and jobs.
 func TransactionalOutbox(st Store) (TransactionalOutboxStore, error) {
 	if split, ok := st.(*SplitStore); ok {
-		st = split.Primary
+		st = split.primary()
 	}
 	outbox, ok := st.(TransactionalOutboxStore)
 	if !ok {
@@ -103,8 +103,11 @@ type Transactor interface {
 // supports Transactor. Otherwise it fails closed: a non-transactional enqueue
 // could leave a committed state change with no way to finish the work.
 func EnqueueTx(ctx context.Context, st Store, job *OutboxJob, mutate func(Store) error) error {
+	if job == nil {
+		return errors.New("outbox job is required")
+	}
 	if split, ok := st.(*SplitStore); ok {
-		st = split.Primary
+		st = split.primary()
 	}
 	tx, ok := st.(Transactor)
 	if !ok {

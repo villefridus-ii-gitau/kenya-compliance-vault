@@ -35,6 +35,13 @@ type MemoryCollectionStore struct {
 	auditHeads map[string]auditHead
 }
 
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 type auditHead struct {
 	sequence int64
 	data     []byte
@@ -49,6 +56,9 @@ func NewMemoryCollectionStore() *MemoryCollectionStore {
 }
 
 func (m *MemoryCollectionStore) Upsert(_ context.Context, collection, id string, doc []byte) error {
+	if m == nil {
+		return store.ErrNotConfigured
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.upsert(collection, id, append([]byte(nil), doc...))
@@ -56,6 +66,9 @@ func (m *MemoryCollectionStore) Upsert(_ context.Context, collection, id string,
 }
 
 func (m *MemoryCollectionStore) upsert(collection, id string, doc []byte) {
+	if m.cols == nil {
+		m.cols = make(map[string]map[string][]byte)
+	}
 	if _, ok := m.cols[collection]; !ok {
 		m.cols[collection] = make(map[string][]byte)
 	}
@@ -63,6 +76,10 @@ func (m *MemoryCollectionStore) upsert(collection, id string, doc []byte) {
 }
 
 func (m *MemoryCollectionStore) CompareAndSwap(ctx context.Context, collection, id string, old, updated []byte) (bool, error) {
+	if m == nil {
+		return false, store.ErrNotConfigured
+	}
+	ctx = safeCtx(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -77,8 +94,15 @@ func (m *MemoryCollectionStore) CompareAndSwap(ctx context.Context, collection, 
 }
 
 func (m *MemoryCollectionStore) appendAudit(ctx context.Context, id string, entry *store.AuditEntry, raw []byte) error {
+	if m == nil {
+		return store.ErrNotConfigured
+	}
+	ctx = safeCtx(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.auditHeads == nil {
+		m.auditHeads = make(map[string]auditHead)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -91,6 +115,10 @@ func (m *MemoryCollectionStore) appendAudit(ctx context.Context, id string, entr
 }
 
 func (m *MemoryCollectionStore) latestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if m == nil {
+		return nil, store.ErrNotConfigured
+	}
+	ctx = safeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -108,6 +136,9 @@ func (m *MemoryCollectionStore) latestAudit(ctx context.Context, tenantID string
 }
 
 func (m *MemoryCollectionStore) Get(_ context.Context, collection, id string) ([]byte, error) {
+	if m == nil {
+		return nil, store.ErrNotConfigured
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c, ok := m.cols[collection]
@@ -122,6 +153,9 @@ func (m *MemoryCollectionStore) Get(_ context.Context, collection, id string) ([
 }
 
 func (m *MemoryCollectionStore) List(_ context.Context, collection string) ([][]byte, error) {
+	if m == nil {
+		return nil, store.ErrNotConfigured
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c, ok := m.cols[collection]
@@ -180,11 +214,26 @@ func NewMemoryStore() *Store {
 	return NewStore("memory", NewMemoryCollectionStore())
 }
 
+// cs returns the collection backend, substituting an unconfigured stub for
+// a nil receiver or a zero-value Store whose backend was never set.
+func (s *Store) cs() CollectionStore {
+	if s == nil || s.colStore == nil {
+		return unconfiguredCollection{}
+	}
+	return s.colStore
+}
+
 func (s *Store) Migrate(context.Context) error { return nil }
-func (s *Store) DriverInfo() string            { return "nosql:" + s.driverName }
-func (s *Store) Close() error                  { return s.colStore.Close() }
+func (s *Store) DriverInfo() string {
+	if s == nil {
+		return "nosql:unconfigured"
+	}
+	return "nosql:" + s.driverName
+}
+func (s *Store) Close() error { return s.cs().Close() }
 
 func putDoc[T any](ctx context.Context, cs CollectionStore, col, id string, v *T) error {
+	ctx = safeCtx(ctx)
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -193,6 +242,7 @@ func putDoc[T any](ctx context.Context, cs CollectionStore, col, id string, v *T
 }
 
 func getDoc[T any](ctx context.Context, cs CollectionStore, col, id string) (*T, error) {
+	ctx = safeCtx(ctx)
 	raw, err := cs.Get(ctx, col, id)
 	if err != nil {
 		return nil, err
@@ -205,6 +255,7 @@ func getDoc[T any](ctx context.Context, cs CollectionStore, col, id string) (*T,
 }
 
 func listDocs[T any](ctx context.Context, cs CollectionStore, col string) ([]*T, error) {
+	ctx = safeCtx(ctx)
 	rows, err := cs.List(ctx, col)
 	if err != nil {
 		return nil, err
@@ -236,9 +287,15 @@ func applyWindow[T any](items []*T, f store.Filter) []*T {
 }
 
 func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
+	if doc == nil {
+		return fmt.Errorf("document is required")
+	}
 	return putDoc(ctx, s.colStore, "documents", doc.ID, doc)
 }
 func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
+	if doc == nil {
+		return fmt.Errorf("document is required")
+	}
 	return s.replaceVersioned(ctx, "documents", doc.ID, doc.TenantID, doc.Revision, doc)
 }
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
@@ -273,15 +330,22 @@ func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Doc
 }
 
 func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
+	if env == nil {
+		return fmt.Errorf("envelope is required")
+	}
 	return putDoc(ctx, s.colStore, "envelopes", env.ID, env)
 }
 
 func (s *Store) UpdateEnvelope(ctx context.Context, env *store.Envelope) error {
+	if env == nil {
+		return fmt.Errorf("envelope is required")
+	}
 	return s.replaceVersioned(ctx, "envelopes", env.ID, env.TenantID, env.Revision, env)
 }
 
 func (s *Store) replaceVersioned(ctx context.Context, collection, id, tenantID string, revision uint64, updated any) error {
-	raw, err := s.colStore.Get(ctx, collection, id)
+	ctx = safeCtx(ctx)
+	raw, err := s.cs().Get(ctx, collection, id)
 	if err != nil {
 		return err
 	}
@@ -302,9 +366,9 @@ func (s *Store) replaceVersioned(ctx context.Context, collection, id, tenantID s
 	if err != nil {
 		return err
 	}
-	cs, ok := s.colStore.(AtomicCollectionStore)
+	cs, ok := s.cs().(AtomicCollectionStore)
 	if !ok {
-		return s.colStore.Upsert(ctx, collection, id, payload)
+		return s.cs().Upsert(ctx, collection, id, payload)
 	}
 	swapped, err := cs.CompareAndSwap(ctx, collection, id, raw, payload)
 	if err == nil && !swapped {
@@ -363,6 +427,9 @@ func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Env
 }
 
 func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error {
+	if rec == nil {
+		return fmt.Errorf("consent record is required")
+	}
 	return putDoc(ctx, s.colStore, "consents", rec.ID, rec)
 }
 func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.ConsentRecord, error) {
@@ -400,6 +467,9 @@ func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.Cons
 }
 
 func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
+	if req == nil {
+		return fmt.Errorf("dsar request is required")
+	}
 	return putDoc(ctx, s.colStore, "dsar_requests", req.ID, req)
 }
 func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRequest, error) {
@@ -434,6 +504,9 @@ func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARReq
 }
 
 func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error {
+	if inc == nil {
+		return fmt.Errorf("breach incident is required")
+	}
 	return putDoc(ctx, s.colStore, "breaches", inc.ID, inc)
 }
 func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.BreachIncident, error) {
@@ -465,6 +538,9 @@ func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.Brea
 }
 
 func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer) error {
+	if tr == nil {
+		return fmt.Errorf("transfer record is required")
+	}
 	return putDoc(ctx, s.colStore, "transfers", tr.ID, tr)
 }
 func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
@@ -483,6 +559,9 @@ func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.Cro
 }
 
 func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPolicy) error {
+	if pol == nil {
+		return fmt.Errorf("retention policy is required")
+	}
 	return putDoc(ctx, s.colStore, "retention_policies", pol.ID, pol)
 }
 func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*store.RetentionPolicy, error) {
@@ -514,6 +593,9 @@ func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*s
 }
 
 func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) error {
+	if lic == nil {
+		return fmt.Errorf("compliance license is required")
+	}
 	return putDoc(ctx, s.colStore, "licenses", lic.ID, lic)
 }
 func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.ComplianceLicense, error) {
@@ -538,8 +620,11 @@ func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.Comp
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if entry == nil {
+		return fmt.Errorf("audit entry is required")
+	}
 	key := fmt.Sprintf("%020d_%s", entry.Sequence, entry.ID)
-	if mem, ok := s.colStore.(*MemoryCollectionStore); ok {
+	if mem, ok := s.cs().(*MemoryCollectionStore); ok {
 		raw, err := json.Marshal(entry)
 		if err != nil {
 			return err
@@ -549,7 +634,7 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 	return putDoc(ctx, s.colStore, "audit_log", key, entry)
 }
 func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
-	if mem, ok := s.colStore.(*MemoryCollectionStore); ok {
+	if mem, ok := s.cs().(*MemoryCollectionStore); ok {
 		return mem.latestAudit(ctx, tenantID)
 	}
 	list, err := s.ListAudit(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})

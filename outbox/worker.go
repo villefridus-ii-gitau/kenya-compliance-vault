@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,12 +68,32 @@ func New(st store.OutboxStore) *Worker {
 	}
 }
 
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (w *Worker) nowTime() time.Time {
+	if w != nil && w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
 // Register adds a handler for a job kind.
 func (w *Worker) Register(kind string, handler Handler) error {
-	if kind == "" || handler == nil {
+	if w == nil {
+		return errors.New("outbox worker is not configured")
+	}
+	if strings.TrimSpace(kind) == "" || handler == nil {
 		return errors.New("kind and handler are required")
 	}
 	w.mu.Lock()
+	if w.handlers == nil {
+		w.handlers = make(map[string]Handler)
+	}
 	defer w.mu.Unlock()
 	if _, exists := w.handlers[kind]; exists {
 		return fmt.Errorf("%w: %s", ErrDuplicateRegistration, kind)
@@ -83,6 +104,9 @@ func (w *Worker) Register(kind string, handler Handler) error {
 
 // SetLease overrides the lease duration (useful in tests).
 func (w *Worker) SetLease(d time.Duration) {
+	if w == nil {
+		return
+	}
 	if d > 0 {
 		w.mu.Lock()
 		w.lease = d
@@ -92,6 +116,9 @@ func (w *Worker) SetLease(d time.Duration) {
 
 // SetLogger sets an optional structured logger.
 func (w *Worker) SetLogger(logger *slog.Logger) {
+	if w == nil {
+		return
+	}
 	w.mu.Lock()
 	w.logger = logger
 	w.mu.Unlock()
@@ -100,6 +127,10 @@ func (w *Worker) SetLogger(logger *slog.Logger) {
 // RunOnce reaps expired jobs and processes up to one batch. Each job is claimed
 // just before its handler runs, so queued jobs keep their full lease.
 func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
+	ctx = safeCtx(ctx)
+	if w == nil {
+		return Result{}, ErrLeaseStoreRequired
+	}
 	st, ok := w.store.(store.LeasedOutboxStore)
 	if !ok {
 		return Result{}, ErrLeaseStoreRequired
@@ -107,7 +138,7 @@ func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
 	w.mu.RLock()
 	lease := w.lease
 	w.mu.RUnlock()
-	reaped, err := st.ReapOutbox(ctx, w.now())
+	reaped, err := st.ReapOutbox(ctx, w.nowTime())
 	if err != nil {
 		return Result{}, err
 	}
@@ -116,7 +147,7 @@ func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		jobs, err := st.ClaimOutbox(ctx, "", w.now(), lease, 1)
+		jobs, err := st.ClaimOutbox(ctx, "", w.nowTime(), lease, 1)
 		if err != nil {
 			return result, err
 		}
@@ -138,6 +169,10 @@ func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
 
 // Run drains jobs every interval until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context, interval time.Duration) error {
+	ctx = safeCtx(ctx)
+	if w == nil {
+		return ErrLeaseStoreRequired
+	}
 	if _, ok := w.store.(store.LeasedOutboxStore); !ok {
 		return ErrLeaseStoreRequired
 	}
@@ -169,7 +204,7 @@ func (w *Worker) execute(ctx context.Context, st store.LeasedOutboxStore, job *s
 	w.mu.RLock()
 	handler, ok := w.handlers[job.Kind]
 	w.mu.RUnlock()
-	if job.Attempts <= 0 || !w.now().Before(job.LockedUntil) {
+	if job.Attempts <= 0 || !w.nowTime().Before(job.LockedUntil) {
 		return false, store.ErrOutboxLeaseLost
 	}
 	if !ok {
@@ -188,7 +223,7 @@ func (w *Worker) execute(ctx context.Context, st store.LeasedOutboxStore, job *s
 		// A handler that completed as the worker stopped can still acknowledge.
 		settle, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer stop()
-		err = st.CompleteOutboxLease(settle, job.ID, job.Attempts, w.now())
+		err = st.CompleteOutboxLease(settle, job.ID, job.Attempts, w.nowTime())
 		return err == nil, err
 	}
 	reason := "outbox handler failed"
@@ -211,7 +246,7 @@ func invokeHandler(ctx context.Context, handler Handler, job *store.OutboxJob) (
 }
 
 func (w *Worker) fail(ctx context.Context, st store.LeasedOutboxStore, job *store.OutboxJob, reason string) error {
-	now := w.now()
+	now := w.nowTime()
 	status := store.OutboxPending
 	if job.Attempts >= job.MaxAttempts {
 		status = store.OutboxDeadLetter

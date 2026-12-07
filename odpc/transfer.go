@@ -60,6 +60,10 @@ func NewTransferService(st store.Store, _ *ConsentService, aud *audit.Logger) *T
 // The caller verifies that the consent covers the proposed transfer and the
 // safeguards reference corresponds to actual confirmation.
 func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTransferRequest) (*store.CrossBorderTransfer, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	req.SourceCountry = strings.ToUpper(strings.TrimSpace(req.SourceCountry))
 	if req.SourceCountry == "" {
 		req.SourceCountry = "KE"
@@ -151,5 +155,9 @@ func (s *TransferService) checkTransferConsent(ctx context.Context, req Evaluate
 
 // List returns transfer evaluation records matching f.
 func (s *TransferService) List(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	return s.store.ListTransfers(ctx, f)
 }

@@ -50,6 +50,10 @@ func NewReadinessService(st store.Store, aud *audit.Logger, ds *DSARService, ret
 
 // Check computes a comprehensive ODPC readiness score and findings list for tenantID.
 func (s *ReadinessService) Check(ctx context.Context, tenantID string) (*ReadinessReport, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	now := time.Now().UTC()
 	rep := &ReadinessReport{
 		TenantID:    tenantID,

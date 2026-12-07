@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 )
 
 // ErrNotFound is returned when a requested compliance record does not exist.
@@ -10,6 +12,21 @@ var ErrNotFound = errors.New("record not found")
 
 // ErrConflict indicates that a conditional write lost a concurrent update.
 var ErrConflict = errors.New("concurrent store update")
+
+// isNil reports whether v is nil or an interface holding a typed nil, which
+// would otherwise slip past == nil checks and panic on first use.
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
 
 // EnvelopeUpdater is implemented by stores that can atomically reject stale envelope writes.
 // The stored revision must match env.Revision-1. A conflict returns ErrConflict.
@@ -20,6 +37,12 @@ type EnvelopeUpdater interface {
 // UpdateEnvelope advances an envelope revision and uses a conditional write where
 // supported. Stores without EnvelopeUpdater require a single writer.
 func UpdateEnvelope(ctx context.Context, st Store, env *Envelope) error {
+	if isNil(st) {
+		return ErrNotConfigured
+	}
+	if env == nil {
+		return fmt.Errorf("envelope is required")
+	}
 	next := *env
 	next.Revision++
 	var err error
@@ -43,6 +66,12 @@ type DocumentUpdater interface {
 // UpdateDocument advances a document revision and uses a conditional write where
 // supported. Stores without DocumentUpdater require a single writer.
 func UpdateDocument(ctx context.Context, st Store, doc *Document) error {
+	if isNil(st) {
+		return ErrNotConfigured
+	}
+	if doc == nil {
+		return fmt.Errorf("document is required")
+	}
 	next := *doc
 	next.Revision++
 	var err error
@@ -64,6 +93,12 @@ type AuditWalker interface {
 
 // WalkAudit uses a streaming store when available.
 func WalkAudit(ctx context.Context, st Store, tenantID string, visit func(*AuditEntry) error) error {
+	if isNil(st) {
+		return ErrNotConfigured
+	}
+	if visit == nil {
+		return fmt.Errorf("audit visit callback is required")
+	}
 	if walker, ok := st.(AuditWalker); ok {
 		return walker.WalkAudit(ctx, tenantID, visit)
 	}
@@ -161,13 +196,30 @@ type SplitStore struct {
 // audit logs. Nil backends are replaced by a safe stub that returns
 // ErrNotConfigured instead of causing a nil-pointer panic on first use.
 func NewSplitStore(primary, auditStore Store) *SplitStore {
-	if primary == nil {
+	if isNil(primary) {
 		primary = unconfiguredStore{}
 	}
-	if auditStore == nil {
+	if isNil(auditStore) {
 		auditStore = primary
 	}
 	return &SplitStore{Primary: primary, AuditStore: auditStore}
+}
+
+// primary returns the operational backend, substituting an unconfigured stub
+// for a nil SplitStore or a zero-value SplitStore whose Primary was never set.
+func (s *SplitStore) primary() Store {
+	if s == nil || isNil(s.Primary) {
+		return unconfiguredStore{}
+	}
+	return s.Primary
+}
+
+// audit returns the audit backend, falling back to the primary backend.
+func (s *SplitStore) audit() Store {
+	if s == nil || isNil(s.AuditStore) {
+		return s.primary()
+	}
+	return s.AuditStore
 }
 
 // unconfiguredStore implements Store without any backend. It lets callers keep
@@ -247,26 +299,26 @@ func (unconfiguredStore) ListAudit(context.Context, Filter) ([]*AuditEntry, erro
 }
 
 func (s *SplitStore) Migrate(ctx context.Context) error {
-	if err := s.Primary.Migrate(ctx); err != nil {
+	if err := s.primary().Migrate(ctx); err != nil {
 		return err
 	}
-	if s.AuditStore != nil && s.AuditStore != s.Primary {
-		return s.AuditStore.Migrate(ctx)
+	if s.audit() != s.primary() {
+		return s.audit().Migrate(ctx)
 	}
 	return nil
 }
 
 func (s *SplitStore) DriverInfo() string {
-	if s.AuditStore == nil || s.AuditStore == s.Primary {
-		return s.Primary.DriverInfo()
+	if s.audit() == s.primary() {
+		return s.primary().DriverInfo()
 	}
-	return "split(" + s.Primary.DriverInfo() + "+audit:" + s.AuditStore.DriverInfo() + ")"
+	return "split(" + s.primary().DriverInfo() + "+audit:" + s.audit().DriverInfo() + ")"
 }
 
 func (s *SplitStore) Close() error {
-	err1 := s.Primary.Close()
-	if s.AuditStore != nil && s.AuditStore != s.Primary {
-		if err2 := s.AuditStore.Close(); err1 == nil {
+	err1 := s.primary().Close()
+	if s.audit() != s.primary() {
+		if err2 := s.audit().Close(); err1 == nil {
 			return err2
 		}
 	}
@@ -274,94 +326,94 @@ func (s *SplitStore) Close() error {
 }
 
 func (s *SplitStore) SaveDocument(ctx context.Context, doc *Document) error {
-	return s.Primary.SaveDocument(ctx, doc)
+	return s.primary().SaveDocument(ctx, doc)
 }
 func (s *SplitStore) UpdateDocument(ctx context.Context, doc *Document) error {
-	if updater, ok := s.Primary.(DocumentUpdater); ok {
+	if updater, ok := s.primary().(DocumentUpdater); ok {
 		return updater.UpdateDocument(ctx, doc)
 	}
-	return s.Primary.SaveDocument(ctx, doc)
+	return s.primary().SaveDocument(ctx, doc)
 }
 func (s *SplitStore) GetDocument(ctx context.Context, tenantID, id string) (*Document, error) {
-	return s.Primary.GetDocument(ctx, tenantID, id)
+	return s.primary().GetDocument(ctx, tenantID, id)
 }
 func (s *SplitStore) ListDocuments(ctx context.Context, f Filter) ([]*Document, error) {
-	return s.Primary.ListDocuments(ctx, f)
+	return s.primary().ListDocuments(ctx, f)
 }
 func (s *SplitStore) SaveEnvelope(ctx context.Context, env *Envelope) error {
-	return s.Primary.SaveEnvelope(ctx, env)
+	return s.primary().SaveEnvelope(ctx, env)
 }
 func (s *SplitStore) UpdateEnvelope(ctx context.Context, env *Envelope) error {
-	if updater, ok := s.Primary.(EnvelopeUpdater); ok {
+	if updater, ok := s.primary().(EnvelopeUpdater); ok {
 		return updater.UpdateEnvelope(ctx, env)
 	}
-	return s.Primary.SaveEnvelope(ctx, env)
+	return s.primary().SaveEnvelope(ctx, env)
 }
 func (s *SplitStore) GetEnvelope(ctx context.Context, tenantID, id string) (*Envelope, error) {
-	return s.Primary.GetEnvelope(ctx, tenantID, id)
+	return s.primary().GetEnvelope(ctx, tenantID, id)
 }
 func (s *SplitStore) GetEnvelopeByExternalID(ctx context.Context, externalID string) (*Envelope, error) {
-	return s.Primary.GetEnvelopeByExternalID(ctx, externalID)
+	return s.primary().GetEnvelopeByExternalID(ctx, externalID)
 }
 func (s *SplitStore) ListEnvelopes(ctx context.Context, f Filter) ([]*Envelope, error) {
-	return s.Primary.ListEnvelopes(ctx, f)
+	return s.primary().ListEnvelopes(ctx, f)
 }
 func (s *SplitStore) SaveConsent(ctx context.Context, rec *ConsentRecord) error {
-	return s.Primary.SaveConsent(ctx, rec)
+	return s.primary().SaveConsent(ctx, rec)
 }
 func (s *SplitStore) GetConsent(ctx context.Context, tenantID, id string) (*ConsentRecord, error) {
-	return s.Primary.GetConsent(ctx, tenantID, id)
+	return s.primary().GetConsent(ctx, tenantID, id)
 }
 func (s *SplitStore) ListConsents(ctx context.Context, f Filter) ([]*ConsentRecord, error) {
-	return s.Primary.ListConsents(ctx, f)
+	return s.primary().ListConsents(ctx, f)
 }
 func (s *SplitStore) SaveDSAR(ctx context.Context, req *DSARRequest) error {
-	return s.Primary.SaveDSAR(ctx, req)
+	return s.primary().SaveDSAR(ctx, req)
 }
 func (s *SplitStore) GetDSAR(ctx context.Context, tenantID, id string) (*DSARRequest, error) {
-	return s.Primary.GetDSAR(ctx, tenantID, id)
+	return s.primary().GetDSAR(ctx, tenantID, id)
 }
 func (s *SplitStore) ListDSARs(ctx context.Context, f Filter) ([]*DSARRequest, error) {
-	return s.Primary.ListDSARs(ctx, f)
+	return s.primary().ListDSARs(ctx, f)
 }
 func (s *SplitStore) SaveBreach(ctx context.Context, inc *BreachIncident) error {
-	return s.Primary.SaveBreach(ctx, inc)
+	return s.primary().SaveBreach(ctx, inc)
 }
 func (s *SplitStore) GetBreach(ctx context.Context, tenantID, id string) (*BreachIncident, error) {
-	return s.Primary.GetBreach(ctx, tenantID, id)
+	return s.primary().GetBreach(ctx, tenantID, id)
 }
 func (s *SplitStore) ListBreaches(ctx context.Context, f Filter) ([]*BreachIncident, error) {
-	return s.Primary.ListBreaches(ctx, f)
+	return s.primary().ListBreaches(ctx, f)
 }
 func (s *SplitStore) SaveTransfer(ctx context.Context, tr *CrossBorderTransfer) error {
-	return s.Primary.SaveTransfer(ctx, tr)
+	return s.primary().SaveTransfer(ctx, tr)
 }
 func (s *SplitStore) ListTransfers(ctx context.Context, f Filter) ([]*CrossBorderTransfer, error) {
-	return s.Primary.ListTransfers(ctx, f)
+	return s.primary().ListTransfers(ctx, f)
 }
 func (s *SplitStore) SaveRetentionPolicy(ctx context.Context, pol *RetentionPolicy) error {
-	return s.Primary.SaveRetentionPolicy(ctx, pol)
+	return s.primary().SaveRetentionPolicy(ctx, pol)
 }
 func (s *SplitStore) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*RetentionPolicy, error) {
-	return s.Primary.GetRetentionPolicy(ctx, tenantID, id)
+	return s.primary().GetRetentionPolicy(ctx, tenantID, id)
 }
 func (s *SplitStore) ListRetentionPolicies(ctx context.Context, f Filter) ([]*RetentionPolicy, error) {
-	return s.Primary.ListRetentionPolicies(ctx, f)
+	return s.primary().ListRetentionPolicies(ctx, f)
 }
 func (s *SplitStore) SaveLicense(ctx context.Context, lic *ComplianceLicense) error {
-	return s.Primary.SaveLicense(ctx, lic)
+	return s.primary().SaveLicense(ctx, lic)
 }
 func (s *SplitStore) ListLicenses(ctx context.Context, f Filter) ([]*ComplianceLicense, error) {
-	return s.Primary.ListLicenses(ctx, f)
+	return s.primary().ListLicenses(ctx, f)
 }
 func (s *SplitStore) AppendAudit(ctx context.Context, entry *AuditEntry) error {
-	return s.AuditStore.AppendAudit(ctx, entry)
+	return s.audit().AppendAudit(ctx, entry)
 }
 func (s *SplitStore) GetLatestAudit(ctx context.Context, tenantID string) (*AuditEntry, error) {
-	return s.AuditStore.GetLatestAudit(ctx, tenantID)
+	return s.audit().GetLatestAudit(ctx, tenantID)
 }
 func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
-	return s.AuditStore.ListAudit(ctx, f)
+	return s.audit().ListAudit(ctx, f)
 }
 func (s *SplitStore) WalkAudit(ctx context.Context, tenantID string, visit func(*AuditEntry) error) error {
 	return WalkAudit(ctx, s.AuditStore, tenantID, visit)

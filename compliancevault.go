@@ -200,6 +200,12 @@ func NewVerifier(opts VerifyOptions) *verify.Runner { return verify.NewRunner(op
 
 // VerifyAuditChain recomputes and validates the hash chain for tenantID.
 func VerifyAuditChain(ctx context.Context, v *Vault, tenantID string) (*AuditVerification, error) {
+	if v == nil || v.Audit == nil {
+		return nil, ErrNotConfigured
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return v.Audit.VerifyChain(ctx, tenantID)
 }
 

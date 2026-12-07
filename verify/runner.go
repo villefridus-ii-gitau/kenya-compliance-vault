@@ -45,6 +45,9 @@ type VerificationReport struct {
 
 // FormatText returns a clear human-readable verification report.
 func (r *VerificationReport) FormatText() string {
+	if r == nil {
+		return "=== Kenya Compliance Vault Verification [FAIL] (nil report) ===\n"
+	}
 	var sb strings.Builder
 	status := "PASS"
 	if !r.Passed {
@@ -104,6 +107,12 @@ func NewRunner(opts Options) *Runner {
 // RunAll executes a comprehensive suite covering DB tables, ODPC consent/DSAR/breach/transfer,
 // KICA §83B exclusion + §83P e-signature sealing, audit chain verification, and readiness scoring.
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
+	if r == nil {
+		return nil, fmt.Errorf("verify runner is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(r.opts.TenantID) == "" || len(r.opts.TenantID) > 128 {
 		return nil, fmt.Errorf("tenant_id must contain between 1 and 128 bytes")
 	}
@@ -298,6 +307,9 @@ func jsonBoolField(body []byte, field string) bool {
 }
 
 func (r *Runner) call(ctx context.Context, method, url string, payload any) (int, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var bodyReader io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)

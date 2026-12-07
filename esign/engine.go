@@ -175,6 +175,22 @@ type Engine struct {
 	verifySigner SignerVerifier
 }
 
+// safeCtx substitutes a background context for a nil one so a nil-context
+// caller mistake does not panic inside context helpers or store calls.
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (e *Engine) configured() error {
+	if e == nil || e.store == nil || e.blobs == nil {
+		return store.ErrNotConfigured
+	}
+	return nil
+}
+
 // NewEngine creates an e-signature Engine with the provided Ed25519 signing keys.
 // If privKey is nil, a fresh Ed25519 key pair is generated automatically.
 func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (*Engine, error) {
@@ -228,6 +244,10 @@ func NewEngineWithVerifier(st store.Store, blobs storage.BlobStore, aud *audit.L
 // CreateEnvelope validates KICA §83B exclusions, signer limits (1–10), and field
 // definitions, then saves a draft Envelope bound to the vaulted Document's SHA-256.
 func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	// Canonicalize before checking the KICA §83B exclusion list: "Will Codicil",
 	// "WILL-CODICIL" and "will   codicil" are all the same excluded document.
 	docType := values.Canonical(req.DocumentType)
@@ -381,6 +401,10 @@ func looksLikeEmail(s string) bool {
 
 // SendEnvelope issues unique cryptographic signing tokens and activates initial signers.
 func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID string) (*SendResult, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
@@ -434,6 +458,10 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 // Sign executes a signer's signature, checks sequential ordering and sole-control
 // verification, populates assigned fields, and seals the envelope once all signers complete.
 func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	env, err := e.Get(ctx, req.TenantID, req.EnvelopeID)
 	if err != nil {
 		return nil, err
@@ -577,6 +605,10 @@ func activateNextSigners(signers []store.Signer) {
 
 // Decline marks the envelope declined by signerID with a recorded reason.
 func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, token, reason string) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if err := e.configured(); err != nil {
+		return nil, err
+	}
 	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
@@ -608,6 +640,10 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 
 // Get returns an Envelope by tenant and ID.
 func (e *Engine) Get(ctx context.Context, tenantID, envelopeID string) (*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if e == nil || e.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
@@ -620,5 +656,9 @@ func (e *Engine) Get(ctx context.Context, tenantID, envelopeID string) (*store.E
 
 // List returns Envelopes matching f.
 func (e *Engine) List(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
+	ctx = safeCtx(ctx)
+	if e == nil || e.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	return e.store.ListEnvelopes(ctx, f)
 }

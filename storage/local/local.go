@@ -35,7 +35,17 @@ const headerSize = len(blobMagic) + digestSize
 
 // NewBlobStore initializes a local filesystem BlobStore rooted at rootDir.
 // If aesKey is 32 bytes, all blobs are encrypted with AES-256-GCM before writing to disk.
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func NewBlobStore(rootDir string, aesKey []byte) (*BlobStore, error) {
+	if strings.TrimSpace(rootDir) == "" {
+		return nil, fmt.Errorf("blob directory is required")
+	}
 	if len(aesKey) != 0 && len(aesKey) != 32 {
 		return nil, crypto.ErrInvalidKeySize
 	}
@@ -60,6 +70,9 @@ func NewBlobStore(rootDir string, aesKey []byte) (*BlobStore, error) {
 // Close releases the directory handle held by the store. It is safe to call
 // more than once and is a no-op for stores that were never opened.
 func (s *BlobStore) Close() error {
+	if s == nil {
+		return nil
+	}
 	s.close.Do(func() {
 		if s.root != nil {
 			s.closeErr = s.root.Close()
@@ -85,6 +98,9 @@ func resolveKey(key string) (string, error) {
 }
 
 func (s *BlobStore) rootPath(key string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("blob store is not configured")
+	}
 	if s.root == nil {
 		return "", fmt.Errorf("blob store is closed")
 	}
@@ -93,6 +109,7 @@ func (s *BlobStore) rootPath(key string) (string, error) {
 
 // Put writes the data and its digest together using a temporary file and rename.
 func (s *BlobStore) Put(ctx context.Context, key string, data []byte) (string, int64, error) {
+	ctx = safeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
@@ -150,6 +167,7 @@ func (s *BlobStore) writeBlob(ctx context.Context, rel, header string, data []by
 
 // Get reads, decrypts, and verifies a blob. Older blobs use a .sha256 sidecar.
 func (s *BlobStore) Get(ctx context.Context, key string) ([]byte, error) {
+	ctx = safeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -219,6 +237,7 @@ func (s *BlobStore) verifyBlob(raw []byte, expectedSHA string) ([]byte, bool) {
 
 // Delete removes the blob and its .sha256 sidecar from disk.
 func (s *BlobStore) Delete(ctx context.Context, key string) error {
+	ctx = safeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

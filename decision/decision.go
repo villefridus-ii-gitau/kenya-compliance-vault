@@ -123,6 +123,9 @@ func New(gates ...Gate) (*Engine, error) {
 
 // Decide runs every gate. A gate error or a failed gate denies the operation.
 func (e *Engine) Decide(ctx context.Context, in Input) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := time.Now
 	if e != nil && e.now != nil {
 		now = e.now
@@ -190,15 +193,27 @@ func NewEvidenceGate(name string, required ...string) (*EvidenceGate, error) {
 }
 
 // Name implements Gate.
-func (g *EvidenceGate) Name() string { return g.name }
+func (g *EvidenceGate) Name() string {
+	if g == nil {
+		return ""
+	}
+	return g.name
+}
 
 // Evaluate implements Gate.
 func (g *EvidenceGate) Evaluate(_ context.Context, in Input) (bool, []Reason, error) {
+	if g == nil {
+		return false, []Reason{{Code: "GATE_NOT_CONFIGURED", Severity: SeverityCritical, Message: "evidence gate is not configured"}}, nil
+	}
 	if strings.TrimSpace(in.TenantID) == "" || strings.TrimSpace(in.SubjectID) == "" {
 		return false, []Reason{{Code: "MISSING_IDENTITY", Severity: SeverityCritical,
 			Message: "tenant and subject must be bound"}}, nil
 	}
-	now := g.now()
+	nowFn := g.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	var reasons []Reason
 	for _, kind := range g.required {
 		var rejected []Reason

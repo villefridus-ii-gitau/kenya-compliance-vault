@@ -50,6 +50,13 @@ type Logger struct {
 	store store.Store
 }
 
+func safeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // NewLogger creates an audit Logger backed by st.
 func NewLogger(st store.Store) *Logger {
 	return &Logger{store: st, seed: maphash.MakeSeed()}
@@ -58,6 +65,7 @@ func NewLogger(st store.Store) *Logger {
 // Record scrubs PII from ev.Details, chains to the previous entry hash for the
 // tenant, and persists the resulting AuditEntry.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
+	ctx = safeCtx(ctx)
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
@@ -113,6 +121,7 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 
 // RecordBestEffort reports an audit failure for a mutation that has already committed.
 func (l *Logger) RecordBestEffort(ctx context.Context, ev Event) {
+	ctx = safeCtx(ctx)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := l.Record(writeCtx, ev); err != nil {
@@ -122,6 +131,7 @@ func (l *Logger) RecordBestEffort(ctx context.Context, ev Event) {
 
 // List returns audit entries filtered by f.
 func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	ctx = safeCtx(ctx)
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
@@ -131,6 +141,7 @@ func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry,
 // VerifyChain walks the entire audit chain for tenantID and verifies sequence
 // continuity, PrevHash linkage, and recomputed EntryHash digests.
 func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
+	ctx = safeCtx(ctx)
 	if l == nil || l.store == nil {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}

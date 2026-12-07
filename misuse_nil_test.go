@@ -1,0 +1,218 @@
+package compliancevault_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	cv "github.com/villefridus-ii-gitau/kenya-compliance-vault"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/decision"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/outbox"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/local"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/memory"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
+)
+
+// Regression tests for the nil-context / nil-receiver / zero-value misuse
+// class: a library used by everyone must return errors (or work), never panic,
+// when callers pass a nil context, a nil record, or use a zero-value struct.
+func TestNilContextAndNilReceiverMisuse(t *testing.T) {
+	ctx := context.Background()
+	v, err := cv.NewMemoryVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	doc, err := v.UploadDocument(ctx, cv.UploadDocumentRequest{
+		TenantID: "t", FileName: "a.pdf", Data: []byte("hello"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := map[string]func() error{
+		"NewContext nil ctx": func() error {
+			vv, err := vault.NewContext(nil, vault.Config{AutoMigrate: true})
+			if vv != nil {
+				defer vv.Close()
+			}
+			return err
+		},
+		"UploadDocument nil ctx": func() error {
+			_, err := v.UploadDocument(nil, cv.UploadDocumentRequest{TenantID: "t", FileName: "b.pdf", Data: []byte("x")})
+			return err
+		},
+		"DownloadDocument nil ctx": func() error {
+			_, _, err := v.DownloadDocument(nil, "t", doc.ID, "admin")
+			return err
+		},
+		"VerifyAuditChain nil vault": func() error {
+			_, err := cv.VerifyAuditChain(ctx, nil, "t")
+			return err
+		},
+		"VerifyAuditChain nil ctx": func() error {
+			_, err := cv.VerifyAuditChain(nil, v, "t")
+			return err
+		},
+		"nil vault Close": func() error {
+			var vv *vault.ComplianceVault
+			return vv.Close()
+		},
+		"zero vault UploadDocument": func() error {
+			var vv vault.ComplianceVault
+			_, err := vv.UploadDocument(ctx, cv.UploadDocumentRequest{TenantID: "t", FileName: "a.pdf", Data: []byte("x")})
+			return err
+		},
+		"ESign CreateEnvelope nil ctx": func() error {
+			_, err := v.ESign.CreateEnvelope(nil, cv.CreateEnvelopeRequest{
+				TenantID: "t", DocumentID: doc.ID, Title: "T",
+				Signers: []store.Signer{{Name: "A", Email: "a@b.co.ke"}},
+			})
+			return err
+		},
+		"Consent Grant nil ctx": func() error {
+			_, err := v.Consent.Grant(nil, cv.GrantConsentRequest{
+				TenantID: "t", SubjectID: "s", Purpose: "care", PolicyVersion: "v1",
+			})
+			return err
+		},
+		"WalkAudit nil visit": func() error {
+			return store.WalkAudit(ctx, v.Store, "t", nil)
+		},
+		"WalkAudit nil store": func() error {
+			return store.WalkAudit(ctx, nil, "t", func(*store.AuditEntry) error { return nil })
+		},
+		"UpdateEnvelope nil store/env": func() error {
+			if err := store.UpdateEnvelope(ctx, nil, &store.Envelope{}); err == nil {
+				return err
+			}
+			return store.UpdateEnvelope(ctx, v.Store, nil)
+		},
+		"UpdateDocument nil doc":  func() error { return store.UpdateDocument(ctx, v.Store, nil) },
+		"SaveDocument nil record": func() error { return v.Store.SaveDocument(ctx, nil) },
+		"SaveEnvelope nil record": func() error { return v.Store.SaveEnvelope(ctx, nil) },
+		"AppendAudit nil entry":   func() error { return v.Store.AppendAudit(ctx, nil) },
+		"zero SplitStore Save": func() error {
+			return (&store.SplitStore{}).SaveDocument(ctx, &store.Document{ID: "d", TenantID: "t"})
+		},
+		"zero SplitStore AppendAudit": func() error {
+			return (&store.SplitStore{}).AppendAudit(ctx, &store.AuditEntry{})
+		},
+		"zero SplitStore DriverInfo/Close/Migrate": func() error {
+			s := &store.SplitStore{}
+			_ = s.DriverInfo()
+			if err := s.Close(); err != nil {
+				return err
+			}
+			return s.Migrate(ctx)
+		},
+		"nil sql Store methods": func() error {
+			var s *sqlstore.Store
+			_ = s.DriverInfo()
+			_ = s.DB()
+			if err := s.Close(); err != nil {
+				return err
+			}
+			if err := s.Migrate(ctx); err == nil {
+				return err
+			}
+			_, err := s.GetDocument(ctx, "t", "d")
+			return err
+		},
+		"sql OpenContext nil ctx": func() error {
+			s, err := sqlstore.OpenContext(nil, sqlstore.DialectSQLite, ":memory:", sqlstore.Options{})
+			if s != nil {
+				defer s.Close()
+			}
+			return err
+		},
+		"sql OpenContext dialect conflict": func() error {
+			_, err := sqlstore.OpenContext(ctx, sqlstore.DialectPostgres, ":memory:", sqlstore.Options{Dialect: sqlstore.DialectMySQL})
+			if err == nil || !strings.Contains(err.Error(), "conflicting SQL dialects") {
+				return err
+			}
+			return nil
+		},
+		"zero nosql Store Save/Close": func() error {
+			s := &nosql.Store{}
+			_ = s.DriverInfo()
+			if err := s.Close(); err != nil {
+				return err
+			}
+			return s.SaveDocument(ctx, nil)
+		},
+		"zero MemoryCollectionStore Put": func() error {
+			m := &nosql.MemoryCollectionStore{}
+			return m.Upsert(ctx, "c", "id", []byte(`{}`))
+		},
+		"zero memory BlobStore Put": func() error {
+			m := &memory.BlobStore{}
+			_, _, err := m.Put(ctx, "k", []byte("x"))
+			return err
+		},
+		"local NewBlobStore empty dir": func() error {
+			_, err := local.NewBlobStore("", make([]byte, 32))
+			if err == nil {
+				return err
+			}
+			return nil
+		},
+		"local nil ctx Put": func() error {
+			lb, err := local.NewBlobStore(t.TempDir(), make([]byte, 32))
+			if err != nil {
+				return err
+			}
+			defer lb.Close()
+			_, _, err = lb.Put(nil, "k", []byte("x"))
+			return err
+		},
+		"decision Decide nil ctx": func() error {
+			eng, err := decision.New(decision.GateFunc{NameValue: "g", Fn: func(context.Context, decision.Input) (bool, []decision.Reason, error) {
+				return true, nil, nil
+			}})
+			if err != nil {
+				return err
+			}
+			if res := eng.Decide(nil, decision.Input{TenantID: "t", SubjectID: "s"}); !res.Passed() {
+				return err
+			}
+			return nil
+		},
+		"verify nil runner": func() error {
+			runner := cv.NewVerifier(cv.VerifyOptions{})
+			_, err := runner.RunAll(nil)
+			// Missing BaseURL/Handler is an error, not a panic.
+			if err == nil {
+				return err
+			}
+			return nil
+		},
+		"outbox zero Worker Register": func() error {
+			w := &outbox.Worker{}
+			if err := w.Register("kind", func(context.Context, *store.OutboxJob) error { return nil }); err != nil {
+				return err
+			}
+			w.SetLease(0)
+			w.SetLogger(nil)
+			_, err := w.RunOnce(nil)
+			return err
+		},
+		"WithIdentity nil ctx": func() error {
+			_ = cv.WithIdentity(nil, "t", "a")
+			return nil
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("panicked: %v", r)
+				}
+			}()
+			_ = call()
+		})
+	}
+}

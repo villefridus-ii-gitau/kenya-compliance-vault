@@ -53,6 +53,10 @@ func NewBreachService(st store.Store, aud *audit.Logger) *BreachService {
 
 // Report records a newly discovered breach and computes statutory 48h & 72h deadlines.
 func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*store.BreachIncident, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	if strings.TrimSpace(req.Title) == "" {
 		return nil, fmt.Errorf("breach title is required")
 	}
@@ -117,6 +121,10 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 
 // NotifyODPC records that the statutory breach notification was submitted to the ODPC.
 func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
@@ -140,6 +148,10 @@ func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID st
 
 // NotifySubjects records that affected data subjects were notified without undue delay (DPA §43(1)(b)).
 func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
@@ -160,6 +172,10 @@ func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorI
 
 // GenerateODPCNotice builds a structured statutory breach notification report per Kenya DPA §43.
 func (s *BreachService) GenerateODPCNotice(ctx context.Context, tenantID, id string) (map[string]any, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
@@ -192,5 +208,9 @@ func (s *BreachService) GenerateODPCNotice(ctx context.Context, tenantID, id str
 
 // List returns breach incidents matching f.
 func (s *BreachService) List(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
+	ctx = safeCtx(ctx)
+	if s == nil || s.store == nil {
+		return nil, store.ErrNotConfigured
+	}
 	return s.store.ListBreaches(ctx, f)
 }
