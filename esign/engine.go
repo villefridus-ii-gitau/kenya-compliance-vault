@@ -8,11 +8,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,6 +115,69 @@ var (
 	}()
 )
 
+// singularizeDocumentTypeToken strips a simple trailing plural ("wills" ->
+// "will", "titles" -> "title") so rephrasings cannot evade the §83B list.
+func singularize(token string) string {
+	if len(token) > 3 && strings.HasSuffix(token, "s") && !strings.HasSuffix(token, "ss") {
+		return token[:len(token)-1]
+	}
+	return token
+}
+
+// kicaExcluded reports whether a canonical document type falls under KICA
+// §83B, including plural/rephrased forms and near-miss spellings that are
+// clearly the excluded type in disguise. It returns the matched label.
+func kicaExcluded(docType string) (bool, string) {
+	tokens := strings.FieldsFunc(docType, func(r rune) bool { return r == '_' })
+	singular := make([]string, len(tokens))
+	for i, tok := range tokens {
+		singular[i] = singularize(tok)
+	}
+	sing := strings.Join(singular, "_")
+	if alias, ok := excludedDocumentAliases[sing]; ok {
+		sing = alias
+	}
+	if excludedDocumentTypes[sing] || excludedDocumentTypes[docType] {
+		return true, sing
+	}
+	has := func(w string) bool {
+		for _, tok := range singular {
+			if tok == w {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("will"), has("codicil"), has("testament"), has("cheque"), has("negotiable"), has("promissory"):
+		return true, sing
+	case has("title") && (has("deed") || has("document") || has("land") || has("property")):
+		return true, sing
+	}
+	candidates := make([]string, 0, len(excludedDocumentTypes))
+	for k := range excludedDocumentTypes {
+		candidates = append(candidates, k)
+	}
+	if sug := values.Closest(sing, candidates); sug != "" {
+		return true, sug
+	}
+	return false, ""
+}
+
+// validateFieldGeometry rejects negative or non-finite page/coordinate
+// values (zero means unplaced and remains acceptable for native fields).
+func validateFieldGeometry(f store.SignatureField) error {
+	if f.Page < 0 {
+		return fmt.Errorf("page must not be negative (got %d)", f.Page)
+	}
+	for name, v := range map[string]float64{"x": f.X, "y": f.Y, "width": f.Width, "height": f.Height} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("%s must be a finite non-negative number (got %v)", name, v)
+		}
+	}
+	return nil
+}
+
 func validFieldType(v store.FieldType) (store.FieldType, error) {
 	resolved, err := values.OneOfAliases("field type", string(v), fieldTypeAliases, allowedFieldTypes...)
 	if err != nil {
@@ -184,8 +250,21 @@ func safeCtx(ctx context.Context) context.Context {
 	return ctx
 }
 
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func (e *Engine) configured() error {
-	if e == nil || e.store == nil || e.blobs == nil {
+	if e == nil || isNilValue(e.store) || isNilValue(e.blobs) {
 		return store.ErrNotConfigured
 	}
 	return nil
@@ -199,7 +278,7 @@ func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID
 
 // NewEngineWithVerifier constructs an engine that can verify non-link signing proofs.
 func NewEngineWithVerifier(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey, verify SignerVerifier) (*Engine, error) {
-	if st == nil || blobs == nil {
+	if isNilValue(st) || isNilValue(blobs) {
 		return nil, fmt.Errorf("esign.Engine requires a store and a blob store")
 	}
 	if len(priv) == 0 {
@@ -248,14 +327,22 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 	if err := e.configured(); err != nil {
 		return nil, err
 	}
-	// Canonicalize before checking the KICA §83B exclusion list: "Will Codicil",
-	// "WILL-CODICIL" and "will   codicil" are all the same excluded document.
-	docType := values.Canonical(req.DocumentType)
-	if excludedAlias, ok := excludedDocumentAliases[docType]; ok {
-		docType = excludedAlias
+	if strings.TrimSpace(req.TenantID) == "" {
+		return nil, fmt.Errorf("tenant_id is required")
 	}
-	if excludedDocumentTypes[docType] {
-		return nil, fmt.Errorf("%w: %q", ErrKICAExcludedDocument, req.DocumentType)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	// Canonicalize before checking the KICA §83B exclusion list: "Will Codicil",
+	// "WILL-CODICIL", "wills" and "last will & testament" are all the same
+	// excluded document.
+	docType := values.Canonical(req.DocumentType)
+	if docType == "" {
+		return nil, fmt.Errorf("document_type is required")
+	}
+	if excluded, label := kicaExcluded(docType); excluded {
+		return nil, fmt.Errorf("%w: %q (matched excluded type %q)", ErrKICAExcludedDocument, req.DocumentType, label)
+	}
+	if alias, ok := excludedDocumentAliases[docType]; ok {
+		docType = alias
 	}
 	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.DocumentID) == "" {
 		return nil, fmt.Errorf("title and document_id are required")
@@ -292,13 +379,21 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 
 	signers := make([]store.Signer, len(req.Signers))
 	signerIDs := make(map[string]bool, len(req.Signers))
+	signerEmails := make(map[string]bool, len(req.Signers))
+	explicitOrders := make(map[int]bool, len(req.Signers))
 	for i, s := range req.Signers {
-		if strings.TrimSpace(s.Name) == "" || strings.TrimSpace(s.Email) == "" {
+		s.Name = strings.TrimSpace(s.Name)
+		s.Email = strings.TrimSpace(s.Email)
+		if s.Name == "" || s.Email == "" {
 			return nil, fmt.Errorf("signer[%d] requires name and email", i)
 		}
 		if !looksLikeEmail(s.Email) {
 			return nil, fmt.Errorf("signer[%d] has an invalid email %q", i, s.Email)
 		}
+		if signerEmails[strings.ToLower(s.Email)] {
+			return nil, fmt.Errorf("duplicate signer email %q", s.Email)
+		}
+		signerEmails[strings.ToLower(s.Email)] = true
 		if s.ID == "" {
 			s.ID = fmt.Sprintf("sig_%d", i+1)
 		}
@@ -308,6 +403,14 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 		signerIDs[s.ID] = true
 		if s.Order <= 0 {
 			s.Order = i + 1
+		} else if mode == store.RoutingSequential {
+			// Two signers sharing an explicit order in sequential routing
+			// would both activate at send, silently parallelizing the
+			// workflow the sender asked to be sequential.
+			if explicitOrders[s.Order] {
+				return nil, fmt.Errorf("duplicate signer order %d in sequential routing", s.Order)
+			}
+			explicitOrders[s.Order] = true
 		}
 		if s.VerificationMethod == "" {
 			s.VerificationMethod = "link"
@@ -333,6 +436,9 @@ func (e *Engine) CreateEnvelope(ctx context.Context, req CreateEnvelopeRequest) 
 			return nil, fmt.Errorf("field[%d]: %w", i, err)
 		}
 		f.Type = fieldType
+		if err := validateFieldGeometry(f); err != nil {
+			return nil, fmt.Errorf("field[%d]: %w", i, err)
+		}
 		if !signerIDs[f.SignerID] {
 			return nil, fmt.Errorf("field %q references unknown signer_id %q", f.ID, f.SignerID)
 		}
@@ -455,6 +561,67 @@ func (e *Engine) SendEnvelope(ctx context.Context, tenantID, envelopeID, actorID
 	return &SendResult{Envelope: env, SignerTokens: tokens}, nil
 }
 
+// validateFieldValue checks a signer-supplied value against the field's
+// declared type so garbage ("banana" into a number field, a non-option into
+// a dropdown) cannot be sealed into the envelope as if it were signed data.
+// It returns the value to store (dropdown selections are canonicalized to
+// the sender-declared option spelling).
+func validateFieldValue(f *store.SignatureField, v any) (any, error) {
+	if v == nil {
+		return v, nil
+	}
+	switch f.Type {
+	case store.FieldNumber:
+		switch n := v.(type) {
+		case json.Number:
+			if _, err := n.Float64(); err != nil {
+				return nil, fmt.Errorf("field %q (%s) must be a number", f.ID, f.Type)
+			}
+		case string:
+			if _, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err != nil {
+				return nil, fmt.Errorf("field %q (%s) must be a number", f.ID, f.Type)
+			}
+		case float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		default:
+			return nil, fmt.Errorf("field %q (%s) must be a number", f.ID, f.Type)
+		}
+	case store.FieldCheckbox:
+		switch b := v.(type) {
+		case bool:
+		case string:
+			if !strings.EqualFold(b, "true") && !strings.EqualFold(b, "false") {
+				return nil, fmt.Errorf("field %q (%s) must be true or false", f.ID, f.Type)
+			}
+		default:
+			return nil, fmt.Errorf("field %q (%s) must be true or false", f.ID, f.Type)
+		}
+	case store.FieldDate:
+		switch d := v.(type) {
+		case time.Time:
+		case string:
+			s := strings.TrimSpace(d)
+			if _, err := time.Parse("2006-01-02", s); err != nil {
+				if _, err2 := time.Parse(time.RFC3339, s); err2 != nil {
+					return nil, fmt.Errorf("field %q (%s) must be a date (YYYY-MM-DD)", f.ID, f.Type)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("field %q (%s) must be a date (YYYY-MM-DD)", f.ID, f.Type)
+		}
+	case store.FieldDropdown, store.FieldRadio:
+		if len(f.Options) > 0 {
+			got := strings.TrimSpace(fmt.Sprint(v))
+			for _, opt := range f.Options {
+				if strings.EqualFold(got, strings.TrimSpace(opt)) {
+					return opt, nil
+				}
+			}
+			return nil, fmt.Errorf("field %q (%s) must be one of: %s", f.ID, f.Type, strings.Join(f.Options, ", "))
+		}
+	}
+	return v, nil
+}
+
 // Sign executes a signer's signature, checks sequential ordering and sole-control
 // verification, populates assigned fields, and seals the envelope once all signers complete.
 func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, error) {
@@ -471,6 +638,21 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 		return nil, err
 	}
 
+	// Reject field values that do not belong to this signer instead of
+	// silently dropping them (a mistyped field id would otherwise lose data
+	// the signer believed they had supplied).
+	for key := range req.FieldValues {
+		assigned := false
+		for i := range env.Fields {
+			if env.Fields[i].ID == key && env.Fields[i].SignerID == signer.ID {
+				assigned = true
+				break
+			}
+		}
+		if !assigned {
+			return nil, fmt.Errorf("field_values contains %q which is not a field assigned to signer %q", key, signer.ID)
+		}
+	}
 	// Populate and validate required fields assigned to this signer
 	for i := range env.Fields {
 		f := &env.Fields[i]
@@ -478,7 +660,11 @@ func (e *Engine) Sign(ctx context.Context, req SignRequest) (*store.Envelope, er
 			continue
 		}
 		if v, exists := req.FieldValues[f.ID]; exists {
-			f.Value = v
+			validated, err := validateFieldValue(f, v)
+			if err != nil {
+				return nil, err
+			}
+			f.Value = validated
 		} else if f.Type == store.FieldSignature && req.SignatureText != "" {
 			f.Value = req.SignatureText
 		} else if f.Type == store.FieldSignature || f.Type == store.FieldInitials {
@@ -609,6 +795,9 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 	if err := e.configured(); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(reason) == "" {
+		return nil, fmt.Errorf("decline reason is required")
+	}
 	env, err := e.Get(ctx, tenantID, envelopeID)
 	if err != nil {
 		return nil, err
@@ -641,7 +830,7 @@ func (e *Engine) Decline(ctx context.Context, tenantID, envelopeID, signerID, to
 // Get returns an Envelope by tenant and ID.
 func (e *Engine) Get(ctx context.Context, tenantID, envelopeID string) (*store.Envelope, error) {
 	ctx = safeCtx(ctx)
-	if e == nil || e.store == nil {
+	if e == nil || isNilValue(e.store) {
 		return nil, store.ErrNotConfigured
 	}
 	env, err := e.store.GetEnvelope(ctx, tenantID, envelopeID)
@@ -657,7 +846,7 @@ func (e *Engine) Get(ctx context.Context, tenantID, envelopeID string) (*store.E
 // List returns Envelopes matching f.
 func (e *Engine) List(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
 	ctx = safeCtx(ctx)
-	if e == nil || e.store == nil {
+	if e == nil || isNilValue(e.store) {
 		return nil, store.ErrNotConfigured
 	}
 	return e.store.ListEnvelopes(ctx, f)

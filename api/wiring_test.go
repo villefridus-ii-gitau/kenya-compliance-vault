@@ -240,6 +240,15 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Signer signs before completion (bare completed is not evidence).
+	signedBody, _ := json.Marshal(map[string]any{"event": "signer.signed", "envelope_id": "ext_env_wired", "signer_id": "s1"})
+	signedReq := httptest.NewRequest(http.MethodPost, "/v1/webhooks/signudoc", bytes.NewReader(signedBody))
+	signedReq.Header.Set("X-SignuDoc-Signature", "sha256="+crypto.SignWebhookHMAC(secret, signedBody))
+	signedRec := httptest.NewRecorder()
+	mux.ServeHTTP(signedRec, signedReq)
+	if signedRec.Code != http.StatusOK {
+		t.Fatalf("signer.signed webhook: %d %s", signedRec.Code, signedRec.Body.String())
+	}
 	body, _ := json.Marshal(map[string]any{"event": "envelope.completed", "envelope_id": "ext_env_wired"})
 	if _, err := db.ExecContext(t.Context(), "CREATE TRIGGER reject_job BEFORE INSERT ON kcv_outbox BEGIN SELECT RAISE(ABORT, 'test write failed'); END"); err != nil {
 		t.Fatal(err)
@@ -252,7 +261,7 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 		t.Fatalf("outbox failure: %d %s", rejectedRec.Code, rejectedRec.Body.String())
 	}
 	env, err := v.Store.GetEnvelopeByExternalID(t.Context(), "ext_env_wired")
-	if err != nil || env.Status != store.EnvelopeSent {
+	if err != nil || env.Status != store.EnvelopeInProgress {
 		t.Fatalf("enqueue failure committed the envelope transition: %+v %v", env, err)
 	}
 	if _, err := db.ExecContext(t.Context(), "DROP TRIGGER reject_job"); err != nil {
@@ -272,7 +281,7 @@ func TestSignuDocWebhookEnqueuesDurableFollowUp(t *testing.T) {
 	}
 
 	jobs, err := st.ClaimOutbox(t.Context(), "gck", time.Now().UTC(), time.Minute, 10)
-	if err != nil || len(jobs) != 1 || jobs[0].Kind != "esign.webhook.followup" {
+	if err != nil || len(jobs) != 2 || jobs[0].Kind != "esign.webhook.followup" {
 		t.Fatalf("durable job missing: jobs=%d err=%v", len(jobs), err)
 	}
 

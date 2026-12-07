@@ -183,6 +183,15 @@ func TestAPIEndpointsMountAndSmart404(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendToSignuDoc failed: %v", err)
 	}
+	// The signer signs first; a bare completed event is not evidence.
+	signedBody, _ := json.Marshal(map[string]any{"event": "signer.signed", "envelope_id": extEnv.ExternalID, "signer_id": "s1"})
+	signedReq := httptest.NewRequest(http.MethodPost, "/api/compliance/v1/webhooks/signudoc", bytes.NewReader(signedBody))
+	signedReq.Header.Set("X-SignuDoc-Signature", "sha256="+crypto.SignWebhookHMAC(webhookSecret, signedBody))
+	signedRec := httptest.NewRecorder()
+	mux.ServeHTTP(signedRec, signedReq)
+	if signedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on signer.signed webhook, got %d body=%s", signedRec.Code, signedRec.Body.String())
+	}
 	whBody, _ := json.Marshal(map[string]any{"event": "envelope.completed", "envelope_id": extEnv.ExternalID})
 
 	badReq := httptest.NewRequest(http.MethodPost, "/api/compliance/v1/webhooks/signudoc", bytes.NewReader(whBody))
