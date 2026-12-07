@@ -156,6 +156,7 @@ KICA exclusions, guardian consent) before making a request.
 - [Kenya DPA / ODPC workflows](docs/odpc-kenya-dpa.md) — consent, DSAR, breach, transfer, retention, readiness.
 - [Security & production checklist](docs/security.md) — keys, tokens, webhooks, tenant isolation, deployment.
 - [Troubleshooting](docs/troubleshooting.md) — exact error messages, causes and fixes.
+- [Remaining work & known limitations](docs/remaining-work.md) — everything not fixed, intentionally kept, or not yet verified.
 
 ---
 
