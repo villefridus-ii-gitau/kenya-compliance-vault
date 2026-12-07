@@ -224,3 +224,11 @@ func TestZeroCollectedAtEvidenceIsDenied(t *testing.T) {
 		t.Fatal("empty evidence kind must be rejected")
 	}
 }
+
+func TestZeroValueEvidenceGateDenies(t *testing.T) {
+	g := &EvidenceGate{}
+	passed, reasons, err := g.Evaluate(context.Background(), validInput())
+	if err != nil || passed {
+		t.Fatalf("zero-value gate must deny: passed=%v reasons=%v err=%v", passed, reasons, err)
+	}
+}

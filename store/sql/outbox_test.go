@@ -247,3 +247,29 @@ func TestEnqueueTxFailsClosedWithoutTransactor(t *testing.T) {
 		t.Fatal("expected fail-closed error on non-transactional store")
 	}
 }
+
+func TestOutboxPaddedIdentifiersAreTrimmed(t *testing.T) {
+	ctx := context.Background()
+	st := newOutboxTestStore(t)
+	job := outboxJob("job-pad")
+	job.TenantID = " gck "
+	job.Kind = " charge "
+	job.IdempotencyKey = " idem-pad "
+	if err := st.EnqueueOutbox(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if job.TenantID != "gck" || job.Kind != "charge" || job.IdempotencyKey != "idem-pad" {
+		t.Fatalf("identifiers must be trimmed at enqueue: %+v", job)
+	}
+	got, err := st.GetOutboxByKey(ctx, " gck ", " idem-pad ")
+	if err != nil || got == nil || got.ID != "job-pad" {
+		t.Fatalf("padded lookup must find trimmed job: %+v err=%v", got, err)
+	}
+	claimed, err := st.ClaimOutbox(ctx, " gck ", time.Now().UTC(), time.Minute, 10)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("padded claim tenant must match: jobs=%d err=%v", len(claimed), err)
+	}
+	if err := st.CompleteOutboxLease(ctx, " job-pad ", claimed[0].Attempts, time.Now().UTC()); err != nil {
+		t.Fatalf("padded completion id must trim: %v", err)
+	}
+}

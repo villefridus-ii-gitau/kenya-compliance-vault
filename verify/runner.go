@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -90,12 +91,18 @@ type Runner struct {
 	opts Options
 }
 
+// isNilHTTPClient detects a typed-nil *http.Client, which would otherwise
+// be passed through and behave unpredictably inside net/http.
+func isNilHTTPClient(c *http.Client) bool {
+	return c == nil || (reflect.ValueOf(c).Kind() == reflect.Pointer && reflect.ValueOf(c).IsNil())
+}
+
 // NewRunner creates a Runner from opts.
 func NewRunner(opts Options) *Runner {
 	if opts.TenantID == "" {
 		opts.TenantID = "verify-tenant"
 	}
-	if opts.HTTPClient == nil {
+	if opts.HTTPClient == nil || isNilHTTPClient(opts.HTTPClient) {
 		opts.HTTPClient = &http.Client{
 			Timeout:       15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

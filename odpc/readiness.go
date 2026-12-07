@@ -58,7 +58,11 @@ func (s *ReadinessService) Check(ctx context.Context, tenantID string) (*Readine
 	if s == nil || storeIsNil(s.store) || s.audit == nil || s.dsar == nil || s.retention == nil {
 		return nil, store.ErrNotConfigured
 	}
-	if strings.TrimSpace(tenantID) == "" || len(tenantID) > 128 {
+	// Trim before use: a padded tenant (" gck " from an env var) must check
+	// the real tenant's records, not report a perfect score over an empty
+	// namespace that happens to share the padded name.
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" || len(tenantID) > 128 {
 		return nil, errors.New("tenant_id must contain between 1 and 128 bytes")
 	}
 	now := time.Now().UTC()

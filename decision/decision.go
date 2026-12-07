@@ -250,7 +250,8 @@ func (g *EvidenceGate) Name() string {
 
 // Evaluate implements Gate.
 func (g *EvidenceGate) Evaluate(_ context.Context, in Input) (bool, []Reason, error) {
-	if g == nil {
+	if g == nil || len(g.required) == 0 {
+		// A zero-value EvidenceGate must deny, never approve-by-omission.
 		return false, []Reason{{Code: "GATE_NOT_CONFIGURED", Severity: SeverityCritical, Message: "evidence gate is not configured"}}, nil
 	}
 	if strings.TrimSpace(in.TenantID) == "" || strings.TrimSpace(in.SubjectID) == "" {

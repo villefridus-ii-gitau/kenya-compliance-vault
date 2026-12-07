@@ -2,6 +2,7 @@ package compliancevault_test
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -221,6 +222,15 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			w.SetLogger(nil)
 			_, err := w.RunOnce(nil)
 			return err
+		},
+		"verify typed-nil HTTPClient": func() error {
+			var hc *http.Client
+			runner := cv.NewVerifier(cv.VerifyOptions{BaseURL: "http://127.0.0.1:1", TenantID: "t", HTTPClient: hc})
+			rep, err := runner.RunAll(ctx)
+			if err != nil || rep == nil {
+				return err
+			}
+			return nil
 		},
 		"WithIdentity nil ctx": func() error {
 			_ = cv.WithIdentity(nil, "t", "a")

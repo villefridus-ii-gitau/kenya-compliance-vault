@@ -299,6 +299,10 @@ class ComplianceVaultClient:
             raise ValueError("timeout must be positive and finite")
         if headers is not None and not isinstance(headers, Mapping):
             raise ValueError("headers must be a mapping of header names to values")
+        if headers is not None:
+            for h_name, h_value in headers.items():
+                if not isinstance(h_name, str) or not isinstance(h_value, str):
+                    raise ValueError("header names and values must be strings")
         self.base_url = address.rstrip("/")
         self._headers = dict(headers or {})
         self._timeout = timeout

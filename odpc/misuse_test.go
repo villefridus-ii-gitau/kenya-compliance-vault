@@ -333,3 +333,18 @@ func TestRetentionPolicyCrossTenantOverwriteAndPendingDisposalPolicy(t *testing.
 		t.Fatal("pending must not be persisted when disposal cannot proceed")
 	}
 }
+
+func TestReadinessTrimsPaddedTenant(t *testing.T) {
+	st := nosql.NewMemoryStore()
+	aud := audit.NewLogger(st)
+	dsarSvc := NewDSARService(st, aud)
+	retSvc := NewRetentionService(st, nil, aud)
+	ready := NewReadinessService(st, aud, dsarSvc, retSvc)
+	rep, err := ready.Check(context.Background(), " gck ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TenantID != "gck" {
+		t.Fatalf("padded tenant must be trimmed before checks, got %q", rep.TenantID)
+	}
+}

@@ -126,6 +126,7 @@ func (s *Store) ClaimOutbox(ctx context.Context, tenantID string, now time.Time,
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
+	tenantID = strings.TrimSpace(tenantID)
 	if lease <= 0 {
 		return nil, errors.New("outbox lease must be positive")
 	}
@@ -197,6 +198,8 @@ func (s *Store) GetOutboxByKey(ctx context.Context, tenantID, key string) (*stor
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
+	tenantID = strings.TrimSpace(tenantID)
+	key = strings.TrimSpace(key)
 	return s.getOutboxJob(ctx, s.eq("tenant_id", 1)+" AND "+s.eq("idempotency_key", 2), tenantID, key)
 }
 
@@ -281,6 +284,7 @@ func (s *Store) failOutbox(ctx context.Context, id string, attempt int, now time
 }
 
 func (s *Store) finishOutbox(ctx context.Context, id string, attempt int, now time.Time, status store.OutboxStatus, next time.Time, lastError string) error {
+	id = strings.TrimSpace(id)
 	lastError = strings.ToValidUTF8(strings.ReplaceAll(lastError, "\x00", ""), "")
 	if len(lastError) > 128 {
 		lastError = strings.ToValidUTF8(lastError[:128], "")

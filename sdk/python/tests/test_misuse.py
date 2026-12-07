@@ -206,3 +206,9 @@ class TestBatch7LocalValidation(unittest.TestCase):
             ComplianceVaultClient("http://127.0.0.1:9", timeout=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             ComplianceVaultClient("http://127.0.0.1:9", timeout="15")  # type: ignore[arg-type]
+
+
+class TestHeaderTypes(unittest.TestCase):
+    def test_non_string_header_values_rejected(self):
+        with self.assertRaises(ValueError):
+            ComplianceVaultClient("http://127.0.0.1:9", headers={"X-N": 1})  # type: ignore[dict-item]
