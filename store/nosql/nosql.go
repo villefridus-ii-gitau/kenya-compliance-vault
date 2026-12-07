@@ -290,7 +290,7 @@ func (s *Store) SaveDocument(ctx context.Context, doc *store.Document) error {
 	if doc == nil {
 		return fmt.Errorf("document is required")
 	}
-	return putDoc(ctx, s.colStore, "documents", doc.ID, doc)
+	return putDoc(ctx, s.cs(), "documents", doc.ID, doc)
 }
 func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
 	if doc == nil {
@@ -299,7 +299,7 @@ func (s *Store) UpdateDocument(ctx context.Context, doc *store.Document) error {
 	return s.replaceVersioned(ctx, "documents", doc.ID, doc.TenantID, doc.Revision, doc)
 }
 func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Document, error) {
-	doc, err := getDoc[store.Document](ctx, s.colStore, "documents", id)
+	doc, err := getDoc[store.Document](ctx, s.cs(), "documents", id)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +309,7 @@ func (s *Store) GetDocument(ctx context.Context, tenantID, id string) (*store.Do
 	return doc, nil
 }
 func (s *Store) ListDocuments(ctx context.Context, f store.Filter) ([]*store.Document, error) {
-	all, err := listDocs[store.Document](ctx, s.colStore, "documents")
+	all, err := listDocs[store.Document](ctx, s.cs(), "documents")
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +333,7 @@ func (s *Store) SaveEnvelope(ctx context.Context, env *store.Envelope) error {
 	if env == nil {
 		return fmt.Errorf("envelope is required")
 	}
-	return putDoc(ctx, s.colStore, "envelopes", env.ID, env)
+	return putDoc(ctx, s.cs(), "envelopes", env.ID, env)
 }
 
 func (s *Store) UpdateEnvelope(ctx context.Context, env *store.Envelope) error {
@@ -377,7 +377,7 @@ func (s *Store) replaceVersioned(ctx context.Context, collection, id, tenantID s
 	return err
 }
 func (s *Store) GetEnvelope(ctx context.Context, tenantID, id string) (*store.Envelope, error) {
-	env, err := getDoc[store.Envelope](ctx, s.colStore, "envelopes", id)
+	env, err := getDoc[store.Envelope](ctx, s.cs(), "envelopes", id)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +390,7 @@ func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) 
 	if externalID == "" {
 		return nil, store.ErrNotFound
 	}
-	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
+	all, err := listDocs[store.Envelope](ctx, s.cs(), "envelopes")
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +409,7 @@ func (s *Store) GetEnvelopeByExternalID(ctx context.Context, externalID string) 
 	return result, nil
 }
 func (s *Store) ListEnvelopes(ctx context.Context, f store.Filter) ([]*store.Envelope, error) {
-	all, err := listDocs[store.Envelope](ctx, s.colStore, "envelopes")
+	all, err := listDocs[store.Envelope](ctx, s.cs(), "envelopes")
 	if err != nil {
 		return nil, err
 	}
@@ -430,10 +430,10 @@ func (s *Store) SaveConsent(ctx context.Context, rec *store.ConsentRecord) error
 	if rec == nil {
 		return fmt.Errorf("consent record is required")
 	}
-	return putDoc(ctx, s.colStore, "consents", rec.ID, rec)
+	return putDoc(ctx, s.cs(), "consents", rec.ID, rec)
 }
 func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.ConsentRecord, error) {
-	rec, err := getDoc[store.ConsentRecord](ctx, s.colStore, "consents", id)
+	rec, err := getDoc[store.ConsentRecord](ctx, s.cs(), "consents", id)
 	if err != nil {
 		return nil, err
 	}
@@ -443,7 +443,7 @@ func (s *Store) GetConsent(ctx context.Context, tenantID, id string) (*store.Con
 	return rec, nil
 }
 func (s *Store) ListConsents(ctx context.Context, f store.Filter) ([]*store.ConsentRecord, error) {
-	all, err := listDocs[store.ConsentRecord](ctx, s.colStore, "consents")
+	all, err := listDocs[store.ConsentRecord](ctx, s.cs(), "consents")
 	if err != nil {
 		return nil, err
 	}
@@ -470,10 +470,10 @@ func (s *Store) SaveDSAR(ctx context.Context, req *store.DSARRequest) error {
 	if req == nil {
 		return fmt.Errorf("dsar request is required")
 	}
-	return putDoc(ctx, s.colStore, "dsar_requests", req.ID, req)
+	return putDoc(ctx, s.cs(), "dsar_requests", req.ID, req)
 }
 func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRequest, error) {
-	req, err := getDoc[store.DSARRequest](ctx, s.colStore, "dsar_requests", id)
+	req, err := getDoc[store.DSARRequest](ctx, s.cs(), "dsar_requests", id)
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +483,7 @@ func (s *Store) GetDSAR(ctx context.Context, tenantID, id string) (*store.DSARRe
 	return req, nil
 }
 func (s *Store) ListDSARs(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
-	all, err := listDocs[store.DSARRequest](ctx, s.colStore, "dsar_requests")
+	all, err := listDocs[store.DSARRequest](ctx, s.cs(), "dsar_requests")
 	if err != nil {
 		return nil, err
 	}
@@ -507,10 +507,10 @@ func (s *Store) SaveBreach(ctx context.Context, inc *store.BreachIncident) error
 	if inc == nil {
 		return fmt.Errorf("breach incident is required")
 	}
-	return putDoc(ctx, s.colStore, "breaches", inc.ID, inc)
+	return putDoc(ctx, s.cs(), "breaches", inc.ID, inc)
 }
 func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.BreachIncident, error) {
-	inc, err := getDoc[store.BreachIncident](ctx, s.colStore, "breaches", id)
+	inc, err := getDoc[store.BreachIncident](ctx, s.cs(), "breaches", id)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +520,7 @@ func (s *Store) GetBreach(ctx context.Context, tenantID, id string) (*store.Brea
 	return inc, nil
 }
 func (s *Store) ListBreaches(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
-	all, err := listDocs[store.BreachIncident](ctx, s.colStore, "breaches")
+	all, err := listDocs[store.BreachIncident](ctx, s.cs(), "breaches")
 	if err != nil {
 		return nil, err
 	}
@@ -541,10 +541,10 @@ func (s *Store) SaveTransfer(ctx context.Context, tr *store.CrossBorderTransfer)
 	if tr == nil {
 		return fmt.Errorf("transfer record is required")
 	}
-	return putDoc(ctx, s.colStore, "transfers", tr.ID, tr)
+	return putDoc(ctx, s.cs(), "transfers", tr.ID, tr)
 }
 func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
-	all, err := listDocs[store.CrossBorderTransfer](ctx, s.colStore, "transfers")
+	all, err := listDocs[store.CrossBorderTransfer](ctx, s.cs(), "transfers")
 	if err != nil {
 		return nil, err
 	}
@@ -562,10 +562,10 @@ func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPol
 	if pol == nil {
 		return fmt.Errorf("retention policy is required")
 	}
-	return putDoc(ctx, s.colStore, "retention_policies", pol.ID, pol)
+	return putDoc(ctx, s.cs(), "retention_policies", pol.ID, pol)
 }
 func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*store.RetentionPolicy, error) {
-	pol, err := getDoc[store.RetentionPolicy](ctx, s.colStore, "retention_policies", id)
+	pol, err := getDoc[store.RetentionPolicy](ctx, s.cs(), "retention_policies", id)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +575,7 @@ func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*s
 	return pol, nil
 }
 func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*store.RetentionPolicy, error) {
-	all, err := listDocs[store.RetentionPolicy](ctx, s.colStore, "retention_policies")
+	all, err := listDocs[store.RetentionPolicy](ctx, s.cs(), "retention_policies")
 	if err != nil {
 		return nil, err
 	}
@@ -596,10 +596,10 @@ func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) e
 	if lic == nil {
 		return fmt.Errorf("compliance license is required")
 	}
-	return putDoc(ctx, s.colStore, "licenses", lic.ID, lic)
+	return putDoc(ctx, s.cs(), "licenses", lic.ID, lic)
 }
 func (s *Store) ListLicenses(ctx context.Context, f store.Filter) ([]*store.ComplianceLicense, error) {
-	all, err := listDocs[store.ComplianceLicense](ctx, s.colStore, "licenses")
+	all, err := listDocs[store.ComplianceLicense](ctx, s.cs(), "licenses")
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +631,7 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 		}
 		return mem.appendAudit(ctx, key, entry, raw)
 	}
-	return putDoc(ctx, s.colStore, "audit_log", key, entry)
+	return putDoc(ctx, s.cs(), "audit_log", key, entry)
 }
 func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
 	if mem, ok := s.cs().(*MemoryCollectionStore); ok {
@@ -649,7 +649,7 @@ func (s *Store) GetLatestAudit(ctx context.Context, tenantID string) (*store.Aud
 	return nil, store.ErrNotFound
 }
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
-	all, err := listDocs[store.AuditEntry](ctx, s.colStore, "audit_log")
+	all, err := listDocs[store.AuditEntry](ctx, s.cs(), "audit_log")
 	if err != nil {
 		return nil, err
 	}

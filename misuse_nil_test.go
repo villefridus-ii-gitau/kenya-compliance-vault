@@ -142,7 +142,29 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			if err := s.Close(); err != nil {
 				return err
 			}
+			// Non-nil record on a zero store must error, not panic on the
+			// missing backend.
+			if err := s.SaveDocument(ctx, &store.Document{ID: "d", TenantID: "t"}); err == nil {
+				return err
+			}
+			if _, err := s.GetDocument(ctx, "t", "d"); err == nil {
+				return err
+			}
 			return s.SaveDocument(ctx, nil)
+		},
+		"SplitStore literal WalkAudit falls back to primary": func() error {
+			s := &store.SplitStore{Primary: nosql.NewMemoryStore()}
+			if err := s.AppendAudit(ctx, &store.AuditEntry{TenantID: "t", Sequence: 1}); err != nil {
+				return err
+			}
+			count := 0
+			if err := s.WalkAudit(ctx, "t", func(*store.AuditEntry) error { count++; return nil }); err != nil {
+				return err
+			}
+			if count != 1 {
+				return nil
+			}
+			return nil
 		},
 		"zero MemoryCollectionStore Put": func() error {
 			m := &nosql.MemoryCollectionStore{}

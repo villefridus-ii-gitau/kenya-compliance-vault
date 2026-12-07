@@ -416,5 +416,5 @@ func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, er
 	return s.audit().ListAudit(ctx, f)
 }
 func (s *SplitStore) WalkAudit(ctx context.Context, tenantID string, visit func(*AuditEntry) error) error {
-	return WalkAudit(ctx, s.AuditStore, tenantID, visit)
+	return WalkAudit(ctx, s.audit(), tenantID, visit)
 }
