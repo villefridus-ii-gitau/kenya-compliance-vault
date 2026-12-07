@@ -134,9 +134,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	whBody := []byte(`{"event":"envelope.completed","envelope_id":"sd_env_2026_01"}`)
-	sig := "sha256=" + crypto.SignWebhookHMAC(whSecret, whBody)
-	updated, err := v.SignuDoc.VerifyAndIngestWebhook(ctx, sig, whBody)
+	// SignuDoc reports each signer signing, then envelope completion; the
+	// vault rejects a bare completed event with no signatures behind it.
+	sendWebhook := func(body []byte) (*store.Envelope, error) {
+		sig := "sha256=" + crypto.SignWebhookHMAC(whSecret, body)
+		return v.SignuDoc.VerifyAndIngestWebhook(ctx, sig, body)
+	}
+	if _, err := sendWebhook([]byte(`{"event":"signer.signed","envelope_id":"sd_env_2026_01","signer_id":"s1"}`)); err != nil {
+		log.Fatal(err)
+	}
+	updated, err := sendWebhook([]byte(`{"event":"envelope.completed","envelope_id":"sd_env_2026_01"}`))
 	if err != nil {
 		log.Fatal(err)
 	}

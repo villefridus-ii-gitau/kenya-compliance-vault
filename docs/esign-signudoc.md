@@ -373,8 +373,8 @@ deliveries within five minutes of the server clock. The provider's
 |---|---|
 | `envelope.sent` | Confirms the recorded sent state |
 | `signer.viewed` | `sent` → `in_progress` |
-| `signer.signed` | Marks the named signer `signed`, sets `signed_at` |
-| `envelope.completed` | Sets `completed`, records `completed_at`, and reflects the signed signer snapshot |
+| `signer.signed` | Marks the named signer `signed`, sets `signed_at` (rejected if an earlier sequential signer has not signed yet) |
+| `envelope.completed` | Sets `completed` and records `completed_at`; rejected unless every signer is signed (locally or in the signed snapshot) — send `signer.signed` per signer first |
 | `envelope.declined` | Sets `declined` |
 | `envelope.voided` | Sets `voided` |
 | `envelope.expired` | Sets `expired` |
