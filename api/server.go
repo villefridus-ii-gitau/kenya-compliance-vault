@@ -419,6 +419,10 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 	if !readOnly(w, r) {
 		return
 	}
+	if r.URL.Query().Has("category") && strings.TrimSpace(r.URL.Query().Get("category")) == "" {
+		writeError(w, http.StatusBadRequest, "category must not be empty (use all)")
+		return
+	}
 	cat := r.URL.Query().Get("category")
 	list, err := routes.ResolvePredefined(cat)
 	if err != nil {

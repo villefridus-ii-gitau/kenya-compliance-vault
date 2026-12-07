@@ -88,6 +88,11 @@ type visit struct {
 // slices, arrays, pointers and strings. Cycles are detected so arbitrary caller
 // data structures cannot make this function recurse forever. Cyclic references
 // are cleared, and values with custom JSON representations are scrubbed as JSON.
+//
+// Depth cap: structures nested deeper than ~256 levels are truncated to nil
+// (a privacy-safe direction — PII can never leak through the cap, but
+// harmless data below it is also dropped). Callers redacting untrusted
+// deeply-nested payloads should treat nils at depth as truncation, not data.
 func RedactValue(v any) any {
 	return redact(v, make(map[visit]bool))
 }

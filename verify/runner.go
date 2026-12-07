@@ -219,8 +219,8 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		"tenant_id": r.opts.TenantID, "document_id": docID, "title": "Will", "document_type": "will_codicil",
 		"signers": []map[string]any{{"name": "Test", "email": "t@example.ke"}}, "created_by": "verifier",
 	})
-	if err == nil && code != 422 {
-		err = fmt.Errorf("expected 422 blocking KICA §83B excluded doc, got %d (%s)", code, string(body))
+	if err == nil && (code != 422 || !strings.Contains(strings.ToLower(string(body)), "kica")) {
+		err = fmt.Errorf("expected 422 blocking KICA §83B excluded doc (error naming KICA), got %d (%s)", code, string(body))
 	}
 	record("KICA §83B statutory exclusion guard", err, "blocked will_codicil")
 
@@ -271,14 +271,33 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	record("KICA §83P e-signature sign + Ed25519 seal verification", err, envID)
 
 	// 5. Cross-border transfer evaluation.
-	code, _, err = r.call(ctx, http.MethodPost, baseURL+routes.PathTransfersEvaluate, map[string]any{
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathTransfersEvaluate, map[string]any{
 		"tenant_id": r.opts.TenantID, "destination_country": "US", "recipient_name": "US Vendor",
 		"sensitive_data": true, "mechanism": "standard_contractual_clauses",
 	})
-	if err == nil && code != 422 {
-		err = fmt.Errorf("expected HTTP 422 blocking sensitive transfer without safeguards and consent, got %d", code)
+	if err == nil && (code != 422 || !strings.Contains(strings.ToLower(string(body)), "safeguard")) {
+		err = fmt.Errorf("expected HTTP 422 blocking sensitive transfer without safeguards and consent (error naming safeguards), got %d (%s)", code, string(body))
 	}
 	record("DPA §§48–49 cross-border transfer guard", err, "blocked sensitive transfer without safeguards and consent")
+
+	// 5b. DSAR submission + breach reporting actually work end-to-end (the
+	// suite previously claimed DSAR/breach coverage while making no calls).
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathDSAR, map[string]any{
+		"tenant_id": r.opts.TenantID, "subject_id": "SUBJ-VERIFY", "right_type": "access",
+	})
+	if err == nil && code != 201 {
+		err = fmt.Errorf("expected HTTP 201 for DSAR submission, got %d (%s)", code, string(body))
+	}
+	record("DPA DSAR submission", err, "access DSAR recorded with statutory deadline")
+
+	code, body, err = r.call(ctx, http.MethodPost, baseURL+routes.PathBreaches, map[string]any{
+		"tenant_id": r.opts.TenantID, "title": "Verify drill breach", "description": "Verification suite drill",
+		"affected_count": 1, "risk_level": "low",
+	})
+	if err == nil && code != 201 {
+		err = fmt.Errorf("expected HTTP 201 for breach report, got %d (%s)", code, string(body))
+	}
+	record("DPA §43 breach report", err, "breach recorded with 48h/72h deadlines")
 
 	// 6. Audit chain integrity verification
 	code, body, err = r.call(ctx, http.MethodGet, baseURL+routes.PathAuditVerify+tenantQuery, nil)

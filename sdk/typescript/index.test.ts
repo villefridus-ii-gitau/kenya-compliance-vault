@@ -73,6 +73,7 @@ test('KenyaComplianceVaultClient executes all requests and handles HTTP errors',
         await client.createEnvelope({
           tenant_id: 'gck',
           document_id: 'doc_1',
+          document_type: 'care_agreement',
           title: 'Care Agreement',
           signers: [{ id: 's1', name: 'Jane', email: 'jane@example.ke' }],
         })

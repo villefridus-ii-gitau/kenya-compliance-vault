@@ -6,6 +6,7 @@ import {
   SDKValidationError,
   canonicalizeValue,
   normalizeChoice,
+  type ClientOptions,
 } from './index.ts';
 
 function client(): KenyaComplianceVaultClient {
@@ -142,4 +143,23 @@ test('authenticated mounted requests stop at redirects', async () => {
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('Batch7: DSAR/breach/transfer and constructor misuse fail locally', async () => {
+  const client = new KenyaComplianceVaultClient('http://127.0.0.1:9');
+  await assert.rejects(client.submitDsar({ tenant_id: 'gck', subject_id: 'P1', right_type: 'acces' }), SDKValidationError);
+  await assert.rejects(client.submitDsar({ tenant_id: 'gck', subject_id: 'P1', right_typ: 'access' }), SDKValidationError);
+  await assert.rejects(client.reportBreach({ tenant_id: 'gck', title: 't', description: 'd', affected_count: -1 }), SDKValidationError);
+  await assert.rejects(client.evaluateTransfer({ tenant_id: 'gck', destination_country: 'Nowherelandia' }), SDKValidationError);
+  await assert.rejects(client.evaluateTransfer({ tenant_id: 'gck', destination_country: 'US', mechanism: 'scc' }), SDKValidationError);
+  await assert.rejects(client.grantConsent({ subject_id: 'P1', purpose: 'x', policy_version: 'v1', is_minor: 'true' }), SDKValidationError);
+  await assert.rejects(
+    client.createEnvelope({ document_type: 'wills', document_id: 'd', title: 't', signers: [{ name: 'A', email: 'a@b.co' }] }),
+    SDKValidationError,
+  );
+  await assert.rejects(client.sendEnvelope('gck', 'env_1', '  '), SDKValidationError);
+  // null options from JS callers fall back to defaults instead of TypeError.
+  assert.doesNotThrow(() => new KenyaComplianceVaultClient('http://127.0.0.1:9', null as unknown as ClientOptions));
+  assert.throws(() => new KenyaComplianceVaultClient('http://host\\api'), SDKValidationError);
+  assert.throws(() => new KenyaComplianceVaultClient('http://host/%2e%2e/etc'), SDKValidationError);
 });

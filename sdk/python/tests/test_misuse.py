@@ -163,3 +163,46 @@ class TestPythonSDKMisuse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBatch7LocalValidation(unittest.TestCase):
+    def setUp(self):
+        # Port 9 (discard) is unroutable/fast-refused: any local-validation
+        # miss would surface as a connection RuntimeError, not ValueError.
+        self.client = ComplianceVaultClient("http://127.0.0.1:9")
+
+    def test_dsar_breach_transfer_validate_locally(self):
+        with self.assertRaises(ValueError):
+            self.client.submit_dsar({"tenant_id": "gck", "subject_id": "P1", "right_type": "acces"})
+        with self.assertRaises(ValueError):
+            self.client.submit_dsar({"tenant_id": "gck", "subject_id": "P1", "right_typ": "access"})
+        with self.assertRaises(ValueError):
+            self.client.submit_dsar({"right_type": "access"})
+        with self.assertRaises(ValueError):
+            self.client.report_breach({"tenant_id": "gck", "title": "t", "description": "d", "affected_count": -1})
+        with self.assertRaises(ValueError):
+            self.client.report_breach({"tenant_id": "gck", "title": "t", "description": "d", "risk_lvel": "low"})
+        with self.assertRaises(ValueError):
+            self.client.evaluate_transfer({"tenant_id": "gck", "destination_country": "Nowherelandia"})
+        with self.assertRaises(ValueError):
+            self.client.evaluate_transfer({"tenant_id": "gck", "destination_country": "US", "mechanism": "scc"})
+
+    def test_consent_and_envelope_edges(self):
+        with self.assertRaises(ValueError):
+            self.client.grant_consent({"subject_id": "P1", "purpose": "x", "policy_version": "v1", "is_minor": "true"})
+        with self.assertRaises(ValueError):
+            self.client.grant_consent({"subject_id": "P1", "purpose": "x", "policy_version": "v1", "subject_typ": "child"})
+        with self.assertRaises(ValueError):
+            self.client.create_envelope({"document_type": "wills", "document_id": "d", "title": "t",
+                                         "signers": [{"name": "A", "email": "a@b.co"}]})
+        with self.assertRaises(ValueError):
+            self.client.create_envelope({"document_id": "d", "title": "t",
+                                         "signers": [{"name": "A", "email": "a@b.co"}]})
+        with self.assertRaises(ValueError):
+            self.client.send_envelope("gck", "env_1", actor_id="  ")
+        with self.assertRaises(ValueError):
+            self.client.verify_audit_chain("  ")
+        with self.assertRaises(ValueError):
+            ComplianceVaultClient("http://127.0.0.1:9", timeout=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ComplianceVaultClient("http://127.0.0.1:9", timeout="15")  # type: ignore[arg-type]

@@ -73,7 +73,35 @@ const FIELD_TYPE_ALIASES: Record<string, string> = {
 };
 const SUBJECT_TYPES = ['patient', 'child', 'caregiver', 'guardian', 'franchisee', 'customer', 'data_subject', 'organization', 'staff'] as const;
 const LAWFUL_BASES = ['consent', 'contract', 'legal_obligation', 'vital_interest', 'public_task', 'legitimate_interest'] as const;
-const PROOF_METHODS = ['checkbox', 'esign', 'paper_scan', 'otp', 'explicit_affirmative', 'web_form', 'verbal'] as const;
+const PROOF_METHODS = ['checkbox', 'esign', 'paper_scan', 'otp', 'explicit_affirmative', 'web_form', 'verbal', 'unspecified'] as const;
+const DSAR_RIGHTS = ['access', 'rectification', 'erasure', 'objection', 'restriction', 'portability'] as const;
+const DSAR_RIGHT_ALIASES: Record<string, string> = {
+  access_request: 'access', subject_access: 'access', delete: 'erasure',
+  erasure_request: 'erasure', rectify: 'rectification', correction: 'rectification',
+  object: 'objection', restrict: 'restriction', portability_request: 'portability',
+};
+const RISK_LEVELS = ['low', 'medium', 'high', 'critical'] as const;
+const RISK_LEVEL_ALIASES: Record<string, string> = { moderate: 'medium', severe: 'high', low_risk: 'low', high_risk: 'high', critical_risk: 'critical' };
+const BREACH_ROLES = ['controller', 'processor'] as const;
+const BREACH_ROLE_ALIASES: Record<string, string> = { data_controller: 'controller', data_processor: 'processor' };
+const TRANSFER_MECHANISMS = [
+  'domestic', 'adequate_safeguards', 'standard_contractual_clauses', 'binding_corporate_rules',
+  'explicit_consent', 'contract_necessity', 'public_interest', 'legal_claims',
+] as const;
+const TRANSFER_MECHANISM_ALIASES: Record<string, string> = {
+  scc: 'standard_contractual_clauses', bcr: 'binding_corporate_rules',
+  adequacy: 'adequate_safeguards', safeguards: 'adequate_safeguards', adequate: 'adequate_safeguards',
+  explicit: 'explicit_consent', contract: 'contract_necessity', public: 'public_interest', legal: 'legal_claims',
+};
+const COUNTRY_ALIASES: Record<string, string> = {
+  kenya: 'KE', uganda: 'UG', tanzania: 'TZ', rwanda: 'RW', burundi: 'BI',
+  south_sudan: 'SS', ethiopia: 'ET', somalia: 'SO', usa: 'US', u_s_a: 'US',
+  united_states: 'US', america: 'US', uk: 'UK', united_kingdom: 'UK',
+  britain: 'UK', england: 'UK', germany: 'DE', france: 'FR', netherlands: 'NL',
+  ireland: 'IE', india: 'IN', china: 'CN', japan: 'JP', canada: 'CA',
+  australia: 'AU', uae: 'AE', united_arab_emirates: 'AE', south_africa: 'ZA',
+  nigeria: 'NG', ghana: 'GH', egypt: 'EG', morocco: 'MA',
+};
 
 /** Reduces "  Will-Codicil " to "will_codicil" for tolerant comparisons. */
 export function canonicalizeValue(value: string): string {
@@ -150,6 +178,58 @@ function looksLikeEmail(value: string): boolean {
   return at > 0 && at === value.lastIndexOf('@') && domain.includes('.') && !domain.startsWith('.') && !domain.endsWith('.');
 }
 
+function rejectUnknownKeys(field: string, data: Record<string, unknown>, allowed: readonly string[]): void {
+  for (const key of Object.keys(data)) {
+    if (!allowed.includes(key)) {
+      let best = '';
+      let bestDistance = Infinity;
+      for (const option of allowed) {
+        const d = editDistance(canonicalizeValue(key), canonicalizeValue(option));
+        if (d < bestDistance) { bestDistance = d; best = option; }
+      }
+      const hint = best && bestDistance <= Math.max(2, key.length / 3) ? ` — did you mean "${best}"?` : '';
+      throw new SDKValidationError(`${field} contains unknown field ${JSON.stringify(key)}${hint} (allowed: ${[...allowed].sort().join(', ')})`);
+    }
+  }
+}
+
+function singularizeToken(token: string): string {
+  return token.length > 3 && token.endsWith('s') && !token.endsWith('ss') ? token.slice(0, -1) : token;
+}
+
+/** Mirrors the server §83B matching: singularized tokens, word rules, fuzzy. */
+function kicaExcludedLabel(docType: string): string {
+  const tokens = docType.split('_').filter(Boolean).map(singularizeToken);
+  let singular = tokens.join('_');
+  if (Object.hasOwn(DOCUMENT_TYPE_ALIASES, singular)) singular = DOCUMENT_TYPE_ALIASES[singular];
+  if (KICA_EXCLUDED_DOCUMENT_TYPES.has(singular) || KICA_EXCLUDED_DOCUMENT_TYPES.has(docType)) return singular;
+  const tokenSet = new Set(tokens);
+  if (['will', 'codicil', 'testament', 'cheque', 'negotiable', 'promissory'].some((w) => tokenSet.has(w))) return singular;
+  if (tokenSet.has('title') && ['deed', 'document', 'land', 'property'].some((w) => tokenSet.has(w))) return singular;
+  let best = '';
+  let bestDistance = Infinity;
+  for (const option of KICA_EXCLUDED_DOCUMENT_TYPES) {
+    const d = editDistance(singular, option);
+    if (d < bestDistance) { bestDistance = d; best = option; }
+  }
+  return best && bestDistance <= 2 ? best : '';
+}
+
+function normalizeCategory(category: unknown): string {
+  if (category === undefined || category === null) return 'general';
+  if (typeof category !== 'string') throw new SDKValidationError('category must be a string');
+  return category.trim() || 'general';
+}
+
+function normalizeCountry(field: string, value: unknown): string {
+  const text = requireText(field, value);
+  const code = COUNTRY_ALIASES[canonicalizeValue(text)] ?? text.toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) {
+    throw new SDKValidationError(`${field} must be an ISO 3166-1 alpha-2 code or a known country name (got ${JSON.stringify(value)})`);
+  }
+  return code;
+}
+
 export interface ReadinessReport {
   tenant_id: string;
   compliant: boolean;
@@ -176,8 +256,17 @@ export class KenyaComplianceVaultClient {
     if (typeof baseUrl !== 'string' || baseUrl.trim() === '') {
       throw new SDKValidationError('baseUrl is required');
     }
+    // JS callers can pass null despite the TS signature; fail with a
+    // validation error instead of a TypeError reading .headers.
+    const opts: ClientOptions = options ?? {};
+    if (typeof opts !== 'object') {
+      throw new SDKValidationError('options must be an object');
+    }
     let parsed: URL;
     const address = baseUrl.trim();
+    if (address.includes('\\') || /%2e/i.test(address) || /\/(\.\.?)(\/|$)/.test(address)) {
+      throw new SDKValidationError('baseUrl must not contain backslashes or dot segments');
+    }
     if (!/^https?:\/\//i.test(address) || /[\x00-\x20\x7f]/.test(address)) {
       throw new SDKValidationError('baseUrl must be an absolute http:// or https:// URL');
     }
@@ -193,10 +282,14 @@ export class KenyaComplianceVaultClient {
       throw new SDKValidationError('baseUrl must not contain credentials, a query, or a fragment');
     }
     this.baseUrl = parsed.href.replace(/\/+$/, '');
-    this.headers = new Headers(options.headers);
+    try {
+      this.headers = new Headers(opts.headers);
+    } catch {
+      throw new SDKValidationError('headers must be valid header entries');
+    }
     this.headers.set('Accept', 'application/json');
     this.headers.set('Content-Type', 'application/json');
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.timeoutMs = opts.timeoutMs ?? 15_000;
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 2_147_483_647) {
       throw new SDKValidationError('timeoutMs must be a positive integer of at most 2147483647');
     }
@@ -239,7 +332,7 @@ export class KenyaComplianceVaultClient {
       tenant_id: tenantId,
       owner_id: ownerId,
       file_name: fileName,
-      category: (inputObj.category as string | undefined) || 'general',
+      category: normalizeCategory(inputObj.category),
       classification,
       data_base64: encoded,
     });
@@ -247,7 +340,16 @@ export class KenyaComplianceVaultClient {
 
   async grantConsent(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const input = requireObject('consent payload', payload);
+    rejectUnknownKeys('consent payload', input, [
+      'tenant_id', 'subject_id', 'subject_type', 'is_minor', 'guardian_id', 'guardian_name',
+      'guardian_relation', 'purpose', 'lawful_basis', 'policy_version', 'scope', 'expires_in_days',
+      'proof_ip', 'proof_user_agent', 'proof_method', 'proof_signature', 'actor_id', 'metadata',
+    ]);
+    if (input.is_minor !== undefined && typeof input.is_minor !== 'boolean') {
+      throw new SDKValidationError('is_minor must be a boolean');
+    }
     const normalized: Record<string, unknown> = { ...input };
+    if (input.tenant_id !== undefined) normalized.tenant_id = requireText('tenant_id', input.tenant_id);
     normalized.subject_id = requireText('subject_id', input.subject_id);
     normalized.purpose = requireText('purpose', input.purpose);
     normalized.policy_version = requireText('policy_version', input.policy_version);
@@ -280,11 +382,17 @@ export class KenyaComplianceVaultClient {
   async createEnvelope(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const input = requireObject('envelope payload', payload);
     const normalized: Record<string, unknown> = { ...input };
-    const docType = canonicalizeValue(String(input.document_type ?? ''));
+    rejectUnknownKeys('envelope payload', input, [
+      'tenant_id', 'document_id', 'title', 'document_type', 'routing_mode', 'signers',
+      'fields', 'expires_days', 'created_by', 'metadata',
+    ]);
+    const rawDocType = requireText('document_type', input.document_type);
+    const docType = canonicalizeValue(rawDocType);
     if (Object.hasOwn(DOCUMENT_TYPE_ALIASES, docType)) normalized.document_type = DOCUMENT_TYPE_ALIASES[docType];
     else normalized.document_type = docType;
-    if (KICA_EXCLUDED_DOCUMENT_TYPES.has(docType) || KICA_EXCLUDED_DOCUMENT_TYPES.has(normalized.document_type as string)) {
-      throw new SDKValidationError(`KICA §83B prohibits e-signatures on document_type=${JSON.stringify(String(input.document_type))}`);
+    const excludedLabel = kicaExcludedLabel(docType);
+    if (excludedLabel) {
+      throw new SDKValidationError(`KICA §83B prohibits e-signatures on document_type=${JSON.stringify(rawDocType)} (matched excluded type ${JSON.stringify(excludedLabel)})`);
     }
     normalized.document_id = requireText('document_id', input.document_id);
     normalized.title = requireText('title', input.title);
@@ -314,7 +422,7 @@ export class KenyaComplianceVaultClient {
         const field = requireObject(`fields[${i}]`, raw);
         const out: Record<string, unknown> = { ...field };
         out.type = normalizeChoice(`fields[${i}].type`, field.type as string, FIELD_TYPES, FIELD_TYPE_ALIASES);
-        requireText(`fields[${i}].signer_id`, field.signer_id);
+        out.signer_id = requireText(`fields[${i}].signer_id`, field.signer_id);
         return out;
       });
     }
@@ -327,7 +435,7 @@ export class KenyaComplianceVaultClient {
     return this.request(
       'POST',
       `${PREDEFINED_ROUTES['esign.envelopes']}/${id}/send?tenant_id=${encodeURIComponent(tenant)}`,
-      { tenant_id: tenant, actor_id: actorId },
+      { tenant_id: tenant, actor_id: requireText('actor_id', actorId) },
     );
   }
 
@@ -346,6 +454,63 @@ export class KenyaComplianceVaultClient {
       'GET',
       `${PREDEFINED_ROUTES['esign.envelopes']}/${id}/verify?tenant_id=${encodeURIComponent(tenant)}`,
     );
+  }
+
+  async submitDsar(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const input = requireObject('DSAR payload', payload);
+    rejectUnknownKeys('DSAR payload', input, ['tenant_id', 'subject_id', 'right_type', 'details', 'actor_id']);
+    const out: Record<string, unknown> = { ...input };
+    out.tenant_id = requireText('tenant_id', input.tenant_id);
+    out.subject_id = requireText('subject_id', input.subject_id);
+    out.right_type = normalizeChoice('right_type', input.right_type as string, DSAR_RIGHTS, DSAR_RIGHT_ALIASES);
+    return this.request('POST', PREDEFINED_ROUTES['dsar.submit'], out);
+  }
+
+  async reportBreach(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const input = requireObject('breach payload', payload);
+    rejectUnknownKeys('breach payload', input, [
+      'tenant_id', 'reported_by_role', 'title', 'description', 'data_categories', 'sensitive_data',
+      'affected_count', 'risk_level', 'discovered_at', 'mitigation_measures', 'actor_id',
+    ]);
+    const out: Record<string, unknown> = { ...input };
+    out.tenant_id = requireText('tenant_id', input.tenant_id);
+    out.title = requireText('title', input.title);
+    out.description = requireText('description', input.description);
+    if (input.risk_level !== undefined) {
+      out.risk_level = normalizeChoice('risk_level', input.risk_level as string, RISK_LEVELS, RISK_LEVEL_ALIASES);
+    }
+    if (input.reported_by_role !== undefined) {
+      out.reported_by_role = normalizeChoice('reported_by_role', input.reported_by_role as string, BREACH_ROLES, BREACH_ROLE_ALIASES);
+    }
+    if (input.affected_count !== undefined) {
+      const count = input.affected_count;
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+        throw new SDKValidationError('affected_count must be a non-negative integer');
+      }
+    }
+    return this.request('POST', PREDEFINED_ROUTES['breach.report'], out);
+  }
+
+  async evaluateTransfer(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const input = requireObject('transfer payload', payload);
+    rejectUnknownKeys('transfer payload', input, [
+      'tenant_id', 'source_country', 'destination_country', 'recipient_name', 'subject_id',
+      'data_categories', 'sensitive_data', 'mechanism', 'consent_id', 'dpia_id',
+      'safeguards_reference', 'purpose', 'actor_id',
+    ]);
+    const out: Record<string, unknown> = { ...input };
+    out.tenant_id = requireText('tenant_id', input.tenant_id);
+    out.destination_country = normalizeCountry('destination_country', input.destination_country);
+    if (input.source_country !== undefined && input.source_country !== null) {
+      out.source_country = normalizeCountry('source_country', input.source_country);
+    }
+    if (out.destination_country !== 'KE') {
+      out.recipient_name = requireText('recipient_name', input.recipient_name);
+    }
+    if (input.mechanism !== undefined && input.mechanism !== null) {
+      out.mechanism = normalizeChoice('mechanism', input.mechanism as string, TRANSFER_MECHANISMS, TRANSFER_MECHANISM_ALIASES);
+    }
+    return this.request('POST', PREDEFINED_ROUTES['transfer.evaluate'], out);
   }
 
   async readinessCheck(tenantId: string): Promise<ReadinessReport> {
@@ -390,6 +555,13 @@ export class KenyaComplianceVaultClient {
     if (!res.ok) {
       throw new Error(`${method} ${endpoint} failed (${res.status}): ${await res.text()}`);
     }
-    return (await res.json()) as T;
+    if (res.status === 204) {
+      return {} as T;
+    }
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new Error(`${method} ${endpoint} failed (${res.status}): response is not valid JSON`);
+    }
   }
 }

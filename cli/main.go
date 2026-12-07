@@ -26,6 +26,7 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/routes"
 	sqlstore "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql"
 	_ "github.com/villefridus-ii-gitau/kenya-compliance-vault/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/vault"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/verify"
 )
@@ -43,6 +44,9 @@ func main() {
 		cat := fs.String("category", "all", "Route category (all, vault, esign, consent, dsar, breach, transfer, retention, audit)")
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
+		if strings.TrimSpace(*cat) == "" {
+			must(fmt.Errorf("--category must not be empty (use all)"))
+		}
 		list, err := routes.ResolvePredefined(*cat)
 		must(err)
 		printJSON(list)
@@ -73,7 +77,7 @@ func main() {
 		must(err)
 		defer db.Close()
 		must(db.Migrate(ctx))
-		fmt.Printf("Migrated Kenya Compliance Vault tables cleanly (%s)\n", db.DriverInfo())
+		fmt.Printf("Migrated Kenya Compliance Vault tables cleanly (%s, dsn=%s)\n", db.DriverInfo(), dbDSN)
 
 	case "compliance-check":
 		fs := flag.NewFlagSet("compliance-check", flag.ExitOnError)
@@ -126,7 +130,8 @@ func main() {
 		envID := fs.String("envelope", "", "Envelope ID")
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
-		if strings.TrimSpace(*envID) == "" {
+		*envID = strings.TrimSpace(*envID)
+		if *envID == "" {
 			must(fmt.Errorf("--envelope is required"))
 		}
 		tenantID := validateTenant(*tenant)
@@ -189,12 +194,18 @@ func main() {
 		autoMigrate := fs.Bool("auto-migrate", false, "Migrate database tables at startup")
 		_ = fs.Parse(os.Args[2:])
 		mustNoExtraArgs(fs)
-		if strings.TrimSpace(*addr) == "" {
+		*addr = strings.TrimSpace(*addr)
+		if *addr == "" {
 			must(fmt.Errorf("--addr must not be empty"))
 		}
 		serve(*addr, *dialect, *dsn, *prefix, *schema, *blobDir, *autoMigrate, *allowRemote)
 
 	default:
+		if suggestion := closestCommand(cmd); suggestion != "" {
+			fmt.Fprintf(os.Stderr, "unknown command %q — did you mean %q?\n\n", cmd, suggestion)
+		} else {
+			fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		}
 		printUsage()
 		os.Exit(1)
 	}
@@ -203,6 +214,10 @@ func main() {
 // resolveCLIDialect validates the --db-dialect flag before it can be silently
 // ignored. Previously a typo such as "postgress" fell through to the in-memory
 // store, so operators believed their records were persisted when they were not.
+func closestCommand(cmd string) string {
+	return values.Closest(cmd, []string{"routes", "migrate", "compliance-check", "verify-audit", "verify-seal", "verify", "serve"})
+}
+
 func resolveCLIDialect(raw string) (dialect sqlstore.Dialect, memory bool, err error) {
 	if strings.EqualFold(strings.TrimSpace(raw), "memory") {
 		return "", true, nil
