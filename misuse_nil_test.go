@@ -36,18 +36,18 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 
 	calls := map[string]func() error{
 		"NewContext nil ctx": func() error {
-			vv, err := vault.NewContext(nil, vault.Config{AutoMigrate: true})
+			vv, err := vault.NewContext(nil, vault.Config{AutoMigrate: true}) //lint:ignore SA1012 nil context is the misuse under test
 			if vv != nil {
 				defer vv.Close()
 			}
 			return err
 		},
 		"UploadDocument nil ctx": func() error {
-			_, err := v.UploadDocument(nil, cv.UploadDocumentRequest{TenantID: "t", FileName: "b.pdf", Data: []byte("x")})
+			_, err := v.UploadDocument(nil, cv.UploadDocumentRequest{TenantID: "t", FileName: "b.pdf", Data: []byte("x")}) //lint:ignore SA1012 nil context is the misuse under test
 			return err
 		},
 		"DownloadDocument nil ctx": func() error {
-			_, _, err := v.DownloadDocument(nil, "t", doc.ID, "admin")
+			_, _, err := v.DownloadDocument(nil, "t", doc.ID, "admin") //lint:ignore SA1012 nil context is the misuse under test
 			return err
 		},
 		"VerifyAuditChain nil vault": func() error {
@@ -55,7 +55,7 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			return err
 		},
 		"VerifyAuditChain nil ctx": func() error {
-			_, err := cv.VerifyAuditChain(nil, v, "t")
+			_, err := cv.VerifyAuditChain(nil, v, "t") //lint:ignore SA1012 nil context is the misuse under test
 			return err
 		},
 		"nil vault Close": func() error {
@@ -68,14 +68,14 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			return err
 		},
 		"ESign CreateEnvelope nil ctx": func() error {
-			_, err := v.ESign.CreateEnvelope(nil, cv.CreateEnvelopeRequest{
+			_, err := v.ESign.CreateEnvelope(nil, cv.CreateEnvelopeRequest{ //lint:ignore SA1012 nil context is the misuse under test
 				TenantID: "t", DocumentID: doc.ID, Title: "T",
 				Signers: []store.Signer{{Name: "A", Email: "a@b.co.ke"}},
 			})
 			return err
 		},
 		"Consent Grant nil ctx": func() error {
-			_, err := v.Consent.Grant(nil, cv.GrantConsentRequest{
+			_, err := v.Consent.Grant(nil, cv.GrantConsentRequest{ //lint:ignore SA1012 nil context is the misuse under test
 				TenantID: "t", SubjectID: "s", Purpose: "care", PolicyVersion: "v1",
 			})
 			return err
@@ -124,7 +124,7 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			return err
 		},
 		"sql OpenContext nil ctx": func() error {
-			s, err := sqlstore.OpenContext(nil, sqlstore.DialectSQLite, ":memory:", sqlstore.Options{})
+			s, err := sqlstore.OpenContext(nil, sqlstore.DialectSQLite, ":memory:", sqlstore.Options{}) //lint:ignore SA1012 nil context is the misuse under test
 			if s != nil {
 				defer s.Close()
 			}
@@ -189,7 +189,7 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 				return err
 			}
 			defer lb.Close()
-			_, _, err = lb.Put(nil, "k", []byte("x"))
+			_, _, err = lb.Put(nil, "k", []byte("x")) //lint:ignore SA1012 nil context is the misuse under test
 			return err
 		},
 		"decision Decide nil ctx": func() error {
@@ -199,14 +199,15 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if res := eng.Decide(nil, decision.Input{TenantID: "t", SubjectID: "s"}); !res.Passed() {
+			res := eng.Decide(nil, decision.Input{TenantID: "t", SubjectID: "s"}) //lint:ignore SA1012 nil context is the misuse under test
+			if !res.Passed() {
 				return err
 			}
 			return nil
 		},
 		"verify nil runner": func() error {
 			runner := cv.NewVerifier(cv.VerifyOptions{})
-			_, err := runner.RunAll(nil)
+			_, err := runner.RunAll(nil) //lint:ignore SA1012 nil context is the misuse under test
 			// Missing BaseURL/Handler is an error, not a panic.
 			if err == nil {
 				return err
@@ -220,7 +221,7 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			}
 			w.SetLease(0)
 			w.SetLogger(nil)
-			_, err := w.RunOnce(nil)
+			_, err := w.RunOnce(nil) //lint:ignore SA1012 nil context is the misuse under test
 			return err
 		},
 		"verify typed-nil HTTPClient": func() error {
@@ -233,7 +234,7 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 			return nil
 		},
 		"WithIdentity nil ctx": func() error {
-			_ = cv.WithIdentity(nil, "t", "a")
+			_ = cv.WithIdentity(nil, "t", "a") //lint:ignore SA1012 nil context is the misuse under test
 			return nil
 		},
 	}
