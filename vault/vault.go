@@ -344,6 +344,12 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 	if int64(len(req.Data)) > MaxDocumentBytes {
 		return nil, fmt.Errorf("%w: %d bytes (maximum %d)", ErrDocumentTooLarge, len(req.Data), MaxDocumentBytes)
 	}
+	// An empty tenant would collapse every caller's documents into one
+	// shared namespace (and an unauditable empty-tenant audit chain).
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
+	}
 	if req.Classification == "" {
 		req.Classification = store.ClassPersonal
 	} else {

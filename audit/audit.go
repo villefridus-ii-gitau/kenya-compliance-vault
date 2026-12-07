@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log/slog"
+	"reflect"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/crypto"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/redaction"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 // Event describes an auditable compliance action before redaction and hashing.
@@ -50,6 +53,26 @@ type Logger struct {
 	store store.Store
 }
 
+// isNilStore detects typed-nil stores, which slip past == nil and panic on
+// first use when an ignored constructor error is passed onward.
+func isNilStore(st store.Store) bool {
+	if st == nil {
+		return true
+	}
+	rv := reflect.ValueOf(st)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+var auditOutcomeAliases = map[string]string{
+	"ok": "success", "passed": "success", "error": "failure",
+	"failed": "failure", "fail": "failure", "deny": "denied", "block": "blocked",
+}
+
 func safeCtx(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
@@ -66,14 +89,30 @@ func NewLogger(st store.Store) *Logger {
 // tenant, and persists the resulting AuditEntry.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
 	ctx = safeCtx(ctx)
-	if l == nil || l.store == nil {
+	if l == nil || isNilStore(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// An audit event with no tenant or action is almost certainly a caller
+	// bug; recording it would pollute the empty-tenant chain and hide it.
+	ev.TenantID = strings.TrimSpace(ev.TenantID)
+	ev.Action = strings.TrimSpace(ev.Action)
+	if ev.TenantID == "" {
+		return nil, fmt.Errorf("audit event tenant_id is required")
+	}
+	if ev.Action == "" {
+		return nil, fmt.Errorf("audit event action is required")
+	}
 	if ev.Outcome == "" {
 		ev.Outcome = "success"
+	} else {
+		resolved, err := values.OneOfAliases("audit outcome", ev.Outcome, auditOutcomeAliases, "success", "failure", "denied", "blocked", "approved")
+		if err != nil {
+			return nil, err
+		}
+		ev.Outcome = resolved
 	}
 	entry := &store.AuditEntry{
 		HashVersion:     2,
@@ -132,7 +171,7 @@ func (l *Logger) RecordBestEffort(ctx context.Context, ev Event) {
 // List returns audit entries filtered by f.
 func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
 	ctx = safeCtx(ctx)
-	if l == nil || l.store == nil {
+	if l == nil || isNilStore(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	return l.store.ListAudit(ctx, f)
@@ -142,7 +181,7 @@ func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry,
 // continuity, PrevHash linkage, and recomputed EntryHash digests.
 func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
 	ctx = safeCtx(ctx)
-	if l == nil || l.store == nil {
+	if l == nil || isNilStore(l.store) {
 		return nil, fmt.Errorf("audit logger is not configured")
 	}
 	res := &ChainVerification{TenantID: tenantID, Valid: true}

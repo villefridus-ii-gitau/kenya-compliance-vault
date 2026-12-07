@@ -41,6 +41,7 @@ type EvaluateTransferRequest struct {
 	ConsentID           string                  `json:"consent_id,omitempty"`
 	DPIAID              string                  `json:"dpia_id,omitempty"`
 	SafeguardsReference string                  `json:"safeguards_reference,omitempty"` // Reference to confirmed safeguards for sensitive transfers.
+	Purpose             string                  `json:"purpose,omitempty"`              // Optional stated purpose; when set, the referenced consent must cover it.
 	ActorID             string                  `json:"actor_id,omitempty"`
 }
 
@@ -61,16 +62,29 @@ func NewTransferService(st store.Store, _ *ConsentService, aud *audit.Logger) *T
 // safeguards reference corresponds to actual confirmation.
 func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTransferRequest) (*store.CrossBorderTransfer, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
-	req.SourceCountry = strings.ToUpper(strings.TrimSpace(req.SourceCountry))
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
+	}
+	req.SourceCountry = normalizeCountry(req.SourceCountry)
 	if req.SourceCountry == "" {
 		req.SourceCountry = "KE"
 	}
-	dest := strings.ToUpper(strings.TrimSpace(req.DestinationCountry))
+	if !isISOAlpha2(req.SourceCountry) {
+		return nil, fmt.Errorf("source_country must be an ISO 3166-1 alpha-2 code (got %q)", req.SourceCountry)
+	}
+	dest := normalizeCountry(req.DestinationCountry)
 	if dest == "" {
 		return nil, fmt.Errorf("destination_country is required")
+	}
+	if !isISOAlpha2(dest) {
+		return nil, fmt.Errorf("destination_country must be an ISO 3166-1 alpha-2 code (got %q)", req.DestinationCountry)
+	}
+	if dest != "KE" && strings.TrimSpace(req.RecipientName) == "" {
+		return nil, fmt.Errorf("recipient_name is required for cross-border transfers")
 	}
 	// Normalize known aliases; leave truly unknown values untouched so the
 	// existing §48 rejection path records and audits the blocked attempt.
@@ -98,7 +112,11 @@ func (s *TransferService) EvaluateAndRecord(ctx context.Context, req EvaluateTra
 	}
 
 	if dest == "KE" {
-		tr.Mechanism = store.MechanismDomestic
+		if req.Mechanism != "" && req.Mechanism != store.MechanismDomestic {
+			tr.RejectionReason = fmt.Sprintf("DPA §48: domestic transfer mechanism must be \"domestic\", not %q", req.Mechanism)
+		} else {
+			tr.Mechanism = store.MechanismDomestic
+		}
 	} else {
 		switch tr.Mechanism {
 		case store.MechanismAdequateSafeguards, store.MechanismSCC, store.MechanismBCR, store.MechanismContractNecessity,
@@ -150,14 +168,75 @@ func (s *TransferService) checkTransferConsent(ctx context.Context, req Evaluate
 	if c == nil || c.TenantID != req.TenantID || c.SubjectID != req.SubjectID || c.LawfulBasis != "consent" || !consentActiveAt(c, at) {
 		return "consent_id must refer to active consent for the transfer subject", nil
 	}
+	// The consent must actually cover this transfer: when the caller states
+	// a purpose it must match the consent's purpose (or its scope), and the
+	// data categories sent must fall inside a scoped consent.
+	if purpose := strings.TrimSpace(req.Purpose); purpose != "" {
+		covered := strings.EqualFold(strings.TrimSpace(c.Purpose), purpose)
+		for _, s := range c.Scope {
+			if strings.EqualFold(strings.TrimSpace(s), purpose) {
+				covered = true
+			}
+		}
+		if !covered {
+			return "consent does not cover the stated transfer purpose", nil
+		}
+	}
+	if len(c.Scope) > 0 && len(req.DataCategories) > 0 {
+		scope := make(map[string]bool, len(c.Scope))
+		for _, s := range c.Scope {
+			scope[strings.ToLower(strings.TrimSpace(s))] = true
+		}
+		for _, cat := range req.DataCategories {
+			if !scope[strings.ToLower(strings.TrimSpace(cat))] {
+				return "consent scope does not cover data category " + strings.TrimSpace(cat), nil
+			}
+		}
+	}
 	return "", nil
 }
 
 // List returns transfer evaluation records matching f.
 func (s *TransferService) List(ctx context.Context, f store.Filter) ([]*store.CrossBorderTransfer, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	return s.store.ListTransfers(ctx, f)
+}
+
+// countryAliases folds full country names and common code variants (waht a
+// caller in a config file plausibly types) onto ISO 3166-1 alpha-2 codes.
+// Keys are in values.Canonical form (lower-case, punctuation -> "_").
+var countryAliases = map[string]string{
+	"kenya": "KE", "uganda": "UG", "tanzania": "TZ", "rwanda": "RW",
+	"burundi": "BI", "south_sudan": "SS", "ethiopia": "ET", "somalia": "SO",
+	"usa": "US", "u_s_a": "US", "united_states": "US", "america": "US",
+	"uk": "UK", "united_kingdom": "UK", "britain": "UK", "england": "UK",
+	"germany": "DE", "france": "FR", "netherlands": "NL", "ireland": "IE",
+	"india": "IN", "china": "CN", "japan": "JP", "canada": "CA", "australia": "AU",
+	"uae": "AE", "united_arab_emirates": "AE", "south_africa": "ZA", "nigeria": "NG",
+	"ghana": "GH", "egypt": "EG", "morocco": "MA",
+}
+
+// normalizeCountry maps a caller-supplied country (code, full name, or common
+// variant, in any case/padding) to an upper-case code.
+func normalizeCountry(s string) string {
+	if alias, ok := countryAliases[values.Canonical(s)]; ok {
+		return alias
+	}
+	return strings.ToUpper(strings.TrimSpace(s))
+}
+
+// isISOAlpha2 reports whether s is exactly two ASCII letters.
+func isISOAlpha2(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }

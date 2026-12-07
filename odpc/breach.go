@@ -54,11 +54,18 @@ func NewBreachService(st store.Store, aud *audit.Logger) *BreachService {
 // Report records a newly discovered breach and computes statutory 48h & 72h deadlines.
 func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*store.BreachIncident, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
+	}
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
 	}
 	if strings.TrimSpace(req.Title) == "" {
 		return nil, fmt.Errorf("breach title is required")
+	}
+	if strings.TrimSpace(req.Description) == "" {
+		return nil, fmt.Errorf("breach description is required")
 	}
 	if req.AffectedCount < 0 {
 		return nil, fmt.Errorf("affected_count must not be negative (got %d)", req.AffectedCount)
@@ -88,6 +95,12 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 	disc := time.Now().UTC()
 	if req.DiscoveredAt != nil && !req.DiscoveredAt.IsZero() {
 		disc = req.DiscoveredAt.UTC()
+		// A future discovery time (clock typo, wrong year) would push the
+		// statutory 48h/72h deadlines years into the future and hide the
+		// breach from every overdue check. Allow only small clock skew.
+		if disc.After(time.Now().UTC().Add(5 * time.Minute)) {
+			return nil, fmt.Errorf("discovered_at must not be in the future (got %s)", disc.Format(time.RFC3339))
+		}
 	}
 
 	inc := &store.BreachIncident{
@@ -122,12 +135,17 @@ func (s *BreachService) Report(ctx context.Context, req ReportBreachRequest) (*s
 // NotifyODPC records that the statutory breach notification was submitted to the ODPC.
 func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
+	}
+	if inc.ODPCNotifiedAt != nil {
+		// Idempotent: never overwrite the original statutory notification
+		// timestamp with a later duplicate call.
+		return inc, nil
 	}
 	now := time.Now().UTC()
 	inc.ODPCNotifiedAt = &now
@@ -149,12 +167,15 @@ func (s *BreachService) NotifyODPC(ctx context.Context, tenantID, id, actorID st
 // NotifySubjects records that affected data subjects were notified without undue delay (DPA §43(1)(b)).
 func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorID string) (*store.BreachIncident, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
+	}
+	if inc.SubjectsNotifiedAt != nil {
+		return inc, nil
 	}
 	now := time.Now().UTC()
 	inc.SubjectsNotifiedAt = &now
@@ -173,7 +194,7 @@ func (s *BreachService) NotifySubjects(ctx context.Context, tenantID, id, actorI
 // GenerateODPCNotice builds a structured statutory breach notification report per Kenya DPA §43.
 func (s *BreachService) GenerateODPCNotice(ctx context.Context, tenantID, id string) (map[string]any, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	inc, err := s.store.GetBreach(ctx, tenantID, id)
@@ -209,7 +230,7 @@ func (s *BreachService) GenerateODPCNotice(ctx context.Context, tenantID, id str
 // List returns breach incidents matching f.
 func (s *BreachService) List(ctx context.Context, f store.Filter) ([]*store.BreachIncident, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	return s.store.ListBreaches(ctx, f)

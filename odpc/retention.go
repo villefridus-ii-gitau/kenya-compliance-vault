@@ -51,11 +51,15 @@ func NewRetentionService(st store.Store, blobs storage.BlobStore, aud *audit.Log
 // RegisterPolicy creates or updates a data retention policy.
 func (s *RetentionService) RegisterPolicy(ctx context.Context, pol *store.RetentionPolicy) (*store.RetentionPolicy, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	if pol == nil {
 		return nil, fmt.Errorf("retention policy is required")
+	}
+	pol.TenantID = strings.TrimSpace(pol.TenantID)
+	if pol.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
 	}
 	if strings.TrimSpace(pol.Name) == "" || pol.RetentionDays <= 0 || pol.RetentionDays > MaxRetentionDays {
 		return nil, fmt.Errorf("policy name and retention_days between 1 and %d are required", MaxRetentionDays)
@@ -85,7 +89,7 @@ func (s *RetentionService) RegisterPolicy(ctx context.Context, pol *store.Retent
 // PlaceLegalHold marks a document under legal hold so scheduled disposal is blocked.
 func (s *RetentionService) PlaceLegalHold(ctx context.Context, tenantID, docID, reason, actorID string) (*store.Document, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	doc, err := s.store.GetDocument(ctx, tenantID, docID)
@@ -112,7 +116,7 @@ func (s *RetentionService) PlaceLegalHold(ctx context.Context, tenantID, docID, 
 // ReleaseLegalHold lifts a legal hold on a document.
 func (s *RetentionService) ReleaseLegalHold(ctx context.Context, tenantID, docID, actorID string) (*store.Document, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	doc, err := s.store.GetDocument(ctx, tenantID, docID)
@@ -139,7 +143,7 @@ func (s *RetentionService) ReleaseLegalHold(ctx context.Context, tenantID, docID
 // ListDueForDisposal returns active, non-held documents whose RetainUntil has passed as of now.
 func (s *RetentionService) ListDueForDisposal(ctx context.Context, tenantID string, now time.Time) ([]*store.Document, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	docs, err := s.store.ListDocuments(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
@@ -161,7 +165,7 @@ func (s *RetentionService) ListDueForDisposal(ctx context.Context, tenantID stri
 // DisposeDocument deletes the document's encrypted blob (unless under legal hold) and records disposal.
 func (s *RetentionService) DisposeDocument(ctx context.Context, tenantID, docID, actorID string) (*store.Document, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	doc, err := s.store.GetDocument(ctx, tenantID, docID)
@@ -218,19 +222,30 @@ func (s *RetentionService) DisposeDocument(ctx context.Context, tenantID, docID,
 // RegisterLicense saves a regulatory credential (ODPC registration, facility licence, caregiver cert).
 func (s *RetentionService) RegisterLicense(ctx context.Context, lic *store.ComplianceLicense) (*store.ComplianceLicense, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	if lic == nil {
 		return nil, fmt.Errorf("compliance license is required")
 	}
+	lic.TenantID = strings.TrimSpace(lic.TenantID)
+	if lic.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
+	}
 	if strings.TrimSpace(lic.EntityID) == "" || strings.TrimSpace(lic.LicenseNumber) == "" {
 		return nil, fmt.Errorf("entity_id and license_number are required")
+	}
+	if lic.ExpiresAt.IsZero() {
+		return nil, fmt.Errorf("expires_at is required")
 	}
 	if lic.ID == "" {
 		lic.ID = crypto.RandomID("lic")
 	}
-	lic.Status = computeLicenseStatus(lic.ExpiresAt, time.Now().UTC(), 30)
+	// A revoked licence stays revoked when re-registered; silently marking
+	// it active again would hide a regulatory revocation.
+	if lic.Status != "revoked" {
+		lic.Status = computeLicenseStatus(lic.ExpiresAt, time.Now().UTC(), 30)
+	}
 	if err := s.store.SaveLicense(ctx, lic); err != nil {
 		return nil, err
 	}
@@ -240,7 +255,7 @@ func (s *RetentionService) RegisterLicense(ctx context.Context, lic *store.Compl
 // ListExpiringLicenses returns licences that are expired or expiring within withinDays.
 func (s *RetentionService) ListExpiringLicenses(ctx context.Context, tenantID string, withinDays int, now time.Time) ([]*store.ComplianceLicense, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	all, err := s.store.ListLicenses(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})

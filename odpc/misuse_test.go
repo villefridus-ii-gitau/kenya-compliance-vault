@@ -68,7 +68,7 @@ func TestBreachAndTransferEnumsAreNormalized(t *testing.T) {
 	}
 
 	inc, err := breach.Report(ctx, ReportBreachRequest{
-		TenantID: "gck", Title: "Leak", ReportedByRole: "data processor", RiskLevel: "HIGH",
+		TenantID: "gck", Title: "Leak", Description: "records exposed", ReportedByRole: "data processor", RiskLevel: "HIGH",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestTransferConsentMustBeCurrentAndSpecificToSubject(t *testing.T) {
 		t.Fatal("portability export must require a subject")
 	}
 	req := EvaluateTransferRequest{
-		TenantID: grant.TenantID, SubjectID: "another-subject", DestinationCountry: "US",
+		TenantID: grant.TenantID, SubjectID: "another-subject", DestinationCountry: "US", RecipientName: "US Vendor",
 		Mechanism: store.MechanismSCC, SensitiveData: true, ConsentID: rec.ID, SafeguardsReference: "confirmed-1",
 	}
 	if result, err := transfers.EvaluateAndRecord(ctx, req); !errors.Is(err, ErrCrossBorderTransferBlocked) || result.Approved {
@@ -163,7 +163,7 @@ func TestRetentionInputsAreValidated(t *testing.T) {
 	_, _, _, _, retention, _ := misuseServices()
 	ctx := context.Background()
 	pol, err := retention.RegisterPolicy(ctx, &store.RetentionPolicy{
-		Name: "care", RetentionDays: 30, DisposalAction: "anonymise",
+		TenantID: "gck", Name: "care", RetentionDays: 30, DisposalAction: "anonymise",
 	})
 	if err != nil || pol.DisposalAction != "anonymize" {
 		t.Fatalf("disposal alias not normalized: %+v %v", pol, err)
@@ -176,5 +176,96 @@ func TestRetentionInputsAreValidated(t *testing.T) {
 	}
 	if _, err := retention.RegisterLicense(ctx, nil); err == nil {
 		t.Fatal("nil license must not panic")
+	}
+}
+
+func TestBatch3StateAndDateGuards(t *testing.T) {
+	consent, dsarSvc, breachSvc, transferSvc, _, st := misuseServices()
+	ctx := context.Background()
+
+	// Future breach discovery must not push statutory deadlines out years.
+	future := time.Now().UTC().AddDate(10, 0, 0)
+	if _, err := breachSvc.Report(ctx, ReportBreachRequest{
+		TenantID: "gck", Title: "x", Description: "d", DiscoveredAt: &future,
+	}); err == nil {
+		t.Fatal("future discovered_at must be rejected")
+	}
+	// Duplicate ODPC notification keeps the original timestamp.
+	inc, err := breachSvc.Report(ctx, ReportBreachRequest{
+		TenantID: "gck", Title: "x", Description: "d", AffectedCount: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := breachSvc.NotifyODPC(ctx, "gck", inc.ID, "dpo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := breachSvc.NotifyODPC(ctx, "gck", inc.ID, "dpo")
+	if err != nil || !second.ODPCNotifiedAt.Equal(*first.ODPCNotifiedAt) {
+		t.Fatalf("duplicate notify must be idempotent: %+v err=%v", second, err)
+	}
+
+	// DSAR terminal states cannot flip-flop; completion needs a summary.
+	rec, err := dsarSvc.Submit(ctx, SubmitDSARRequest{TenantID: "gck", SubjectID: "P1", RightType: store.RightAccess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dsarSvc.Complete(ctx, "gck", rec.ID, "  ", nil, "dpo"); err == nil {
+		t.Fatal("empty completion summary must be rejected")
+	}
+	if _, err := dsarSvc.Complete(ctx, "gck", rec.ID, "done", nil, "dpo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dsarSvc.Reject(ctx, "gck", rec.ID, "reason", "dpo"); err == nil {
+		t.Fatal("completed DSAR must not be rejectable")
+	}
+
+	// Omitted proof_method is honestly "unspecified", never fabricated proof.
+	con, err := consent.Grant(ctx, GrantConsentRequest{
+		TenantID: "gck", SubjectID: " P9 ", Purpose: "care", PolicyVersion: "v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if con.ProofMethod != "unspecified" || con.SubjectID != "P9" {
+		t.Fatalf("proof/subject not normalized honestly: %+v", con)
+	}
+	if ok, _, err := consent.HasValidConsent(ctx, "gck", "P9", "care"); err != nil || !ok {
+		t.Fatalf("trimmed subject must find trimmed consent: ok=%v err=%v", ok, err)
+	}
+	_ = st
+
+	// Country names normalize; garbage codes and missing recipients are
+	// rejected; a Kenyan transfer cannot smuggle a bogus mechanism.
+	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
+		TenantID: "gck", DestinationCountry: "Kenya", Mechanism: "telepathy",
+	}); err == nil || !errors.Is(err, ErrCrossBorderTransferBlocked) {
+		t.Fatalf("KE + bogus mechanism must be blocked, got %v", err)
+	}
+	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
+		TenantID: "gck", DestinationCountry: "XX-not-a-country", RecipientName: "r", Mechanism: store.MechanismSCC,
+	}); err == nil {
+		t.Fatal("garbage destination_country must be rejected")
+	}
+	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
+		TenantID: "gck", DestinationCountry: "US", Mechanism: store.MechanismSCC,
+	}); err == nil {
+		t.Fatal("missing recipient_name must be rejected")
+	}
+	// Consent scope must cover the categories actually sent.
+	scoped, err := consent.Grant(ctx, GrantConsentRequest{
+		TenantID: "gck", SubjectID: "P10", Purpose: "care", PolicyVersion: "v1",
+		Scope: []string{"billing"}, ProofMethod: "checkbox",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transferSvc.EvaluateAndRecord(ctx, EvaluateTransferRequest{
+		TenantID: "gck", DestinationCountry: "US", RecipientName: "Vendor", SubjectID: "P10",
+		Mechanism: store.MechanismExplicitConsent, ConsentID: scoped.ID, SafeguardsReference: "s1",
+		DataCategories: []string{"health_records"},
+	}); err == nil || !errors.Is(err, ErrCrossBorderTransferBlocked) {
+		t.Fatalf("out-of-scope category must block transfer, got %v", err)
 	}
 }

@@ -8,6 +8,7 @@ package decision
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -47,7 +48,7 @@ type Attestation struct {
 	Reference   string
 	SubjectID   string
 	CollectedAt time.Time
-	ExpiresAt   time.Time
+	ExpiresAt   time.Time // Zero means the attestation does not expire.
 	Valid       bool
 }
 
@@ -106,17 +107,43 @@ type Engine struct {
 	now   func() time.Time
 }
 
+// safeGateName returns a gate's name, recovering from a panicking or
+// typed-nil gate implementation instead of crashing the decision.
+func safeGateName(gate Gate) (name string) {
+	defer func() {
+		if recover() != nil {
+			name = ""
+		}
+	}()
+	if gate == nil || reflect.ValueOf(gate).Kind() == reflect.Pointer && reflect.ValueOf(gate).IsNil() {
+		return ""
+	}
+	return gate.Name()
+}
+
+// safeEvaluate runs a gate converting any panic into an error so Decide
+// stays fail-closed (deny) instead of crashing the caller.
+func safeEvaluate(ctx context.Context, gate Gate, in Input) (passed bool, reasons []Reason, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			passed, reasons, err = false, nil, errors.New("decision gate panicked")
+		}
+	}()
+	return gate.Evaluate(ctx, in)
+}
+
 // New creates an engine. Gate names must be unique so results are unambiguous.
 func New(gates ...Gate) (*Engine, error) {
 	seen := make(map[string]bool, len(gates))
 	for _, gate := range gates {
-		if gate == nil || gate.Name() == "" {
+		name := safeGateName(gate)
+		if name == "" {
 			return nil, errors.New("decision gate requires a name")
 		}
-		if seen[gate.Name()] {
-			return nil, errors.New("duplicate decision gate: " + gate.Name())
+		if seen[name] {
+			return nil, errors.New("duplicate decision gate: " + name)
 		}
-		seen[gate.Name()] = true
+		seen[name] = true
 	}
 	return &Engine{gates: append([]Gate(nil), gates...), now: time.Now}, nil
 }
@@ -150,18 +177,26 @@ func (e *Engine) Decide(ctx context.Context, in Input) Result {
 			})
 			return result
 		}
-		passed, reasons, err := gate.Evaluate(ctx, in)
+		gateName := safeGateName(gate)
+		passed, reasons, err := safeEvaluate(ctx, gate, in)
 		if err != nil {
 			passed = false
 			reasons = []Reason{{
 				Code: "GATE_ERROR", Severity: SeverityCritical,
-				Message: gate.Name() + " could not evaluate evidence",
+				Message: gateName + " could not evaluate evidence",
 			}}
 		}
 		if !passed && len(reasons) == 0 {
-			reasons = []Reason{{Code: "GATE_FAILED", Severity: SeverityHigh, Message: gate.Name() + " did not pass"}}
+			reasons = []Reason{{Code: "GATE_FAILED", Severity: SeverityHigh, Message: gateName + " did not pass"}}
 		}
-		result.Gates = append(result.Gates, GateResult{Gate: gate.Name(), Passed: passed, Reasons: reasons})
+		// A CRITICAL reason is a denial signal even if a buggy gate returned
+		// passed=true alongside it; the bool alone must never approve.
+		for _, r := range reasons {
+			if r.Severity == SeverityCritical {
+				passed = false
+			}
+		}
+		result.Gates = append(result.Gates, GateResult{Gate: gateName, Passed: passed, Reasons: reasons})
 		result.Reasons = append(result.Reasons, reasons...)
 		if !passed {
 			allPassed = false
@@ -186,10 +221,23 @@ type EvidenceGate struct {
 
 // NewEvidenceGate creates a gate that requires all listed evidence kinds.
 func NewEvidenceGate(name string, required ...string) (*EvidenceGate, error) {
-	if name == "" || len(required) == 0 {
+	name = strings.TrimSpace(name)
+	kinds := make([]string, 0, len(required))
+	seen := make(map[string]bool, len(required))
+	for _, kind := range required {
+		kind = strings.TrimSpace(kind)
+		if kind == "" {
+			return nil, errors.New("evidence gate required kinds must not be empty")
+		}
+		if !seen[kind] {
+			seen[kind] = true
+			kinds = append(kinds, kind)
+		}
+	}
+	if name == "" || len(kinds) == 0 {
 		return nil, errors.New("evidence gate requires a name and at least one kind")
 	}
-	return &EvidenceGate{name: name, required: append([]string(nil), required...), now: time.Now}, nil
+	return &EvidenceGate{name: name, required: kinds, now: time.Now}, nil
 }
 
 // Name implements Gate.
@@ -229,7 +277,7 @@ func (g *EvidenceGate) Evaluate(_ context.Context, in Input) (bool, []Reason, er
 			case att.SubjectID != in.SubjectID:
 				rejected = append(rejected, Reason{Code: "EVIDENCE_SUBJECT_MISMATCH", Severity: SeverityCritical,
 					Message: kind + " is not bound to this subject"})
-			case !att.Valid || strings.TrimSpace(att.Issuer) == "" || strings.TrimSpace(att.Reference) == "" || att.CollectedAt.After(now):
+			case !att.Valid || strings.TrimSpace(att.Issuer) == "" || strings.TrimSpace(att.Reference) == "" || att.CollectedAt.IsZero() || att.CollectedAt.After(now):
 				rejected = append(rejected, Reason{Code: "EVIDENCE_INVALID", Severity: SeverityHigh,
 					Message: kind + " has invalid evidence metadata"})
 			case !att.ExpiresAt.IsZero() && !now.Before(att.ExpiresAt):

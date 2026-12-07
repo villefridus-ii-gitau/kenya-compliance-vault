@@ -2,7 +2,9 @@ package odpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
@@ -51,8 +53,13 @@ func NewReadinessService(st store.Store, aud *audit.Logger, ds *DSARService, ret
 // Check computes a comprehensive ODPC readiness score and findings list for tenantID.
 func (s *ReadinessService) Check(ctx context.Context, tenantID string) (*ReadinessReport, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	// Fail closed: a partially-wired readiness service (or a forgotten
+	// tenant) must never report a perfect score over unchecked territory.
+	if s == nil || storeIsNil(s.store) || s.audit == nil || s.dsar == nil || s.retention == nil {
 		return nil, store.ErrNotConfigured
+	}
+	if strings.TrimSpace(tenantID) == "" || len(tenantID) > 128 {
+		return nil, errors.New("tenant_id must contain between 1 and 128 bytes")
 	}
 	now := time.Now().UTC()
 	rep := &ReadinessReport{

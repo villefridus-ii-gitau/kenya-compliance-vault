@@ -69,13 +69,13 @@ func wiredServer(t *testing.T) (http.Handler, *vault.ComplianceVault, api.MountO
 				}
 				if err == nil && rec.SubjectID == req.SubjectID && rec.Status == store.ConsentGranted && rec.Purpose == "cross_border_transfer" {
 					evidence = append(evidence, decision.Attestation{
-						Kind: "consent", TenantID: req.TenantID, SubjectID: rec.SubjectID, Issuer: "vault", Reference: rec.ID, Valid: true,
+						Kind: "consent", TenantID: req.TenantID, SubjectID: rec.SubjectID, Issuer: "vault", Reference: rec.ID, Valid: true, CollectedAt: time.Now().UTC(),
 					})
 				}
 			}
 			if req.DPIAID == "d-1" && req.TenantID == "gck" && req.SubjectID == "P10023" {
 				evidence = append(evidence, decision.Attestation{
-					Kind: "dpia", TenantID: "gck", SubjectID: "P10023", Issuer: "test-reviewed-dpias", Reference: "d-1", Valid: true,
+					Kind: "dpia", TenantID: "gck", SubjectID: "P10023", Issuer: "test-reviewed-dpias", Reference: "d-1", Valid: true, CollectedAt: time.Now().UTC(),
 				})
 			}
 			return evidence, nil

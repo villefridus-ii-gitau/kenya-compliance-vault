@@ -62,10 +62,10 @@ func TestUploadDocumentNormalizesAndValidatesInputs(t *testing.T) {
 	}
 	defer v.Close()
 
-	if _, err := v.UploadDocument(ctx, UploadDocumentRequest{FileName: "a.pdf", Data: []byte("x"), Classification: "top_secret"}); !errors.Is(err, ErrInvalidClassification) {
+	if _, err := v.UploadDocument(ctx, UploadDocumentRequest{TenantID: "gck", FileName: "a.pdf", Data: []byte("x"), Classification: "top_secret"}); !errors.Is(err, ErrInvalidClassification) {
 		t.Fatalf("expected ErrInvalidClassification, got %v", err)
 	}
-	if _, err := v.UploadDocument(ctx, UploadDocumentRequest{FileName: "a.pdf", Data: []byte("x"), RetentionDays: -1}); err == nil {
+	if _, err := v.UploadDocument(ctx, UploadDocumentRequest{TenantID: "gck", FileName: "a.pdf", Data: []byte("x"), RetentionDays: -1}); err == nil {
 		t.Fatal("expected error for negative retention")
 	}
 
@@ -107,11 +107,11 @@ func TestDirectUploadAndBlobSizeLimits(t *testing.T) {
 		t.Fatal("empty blob key must be rejected")
 	}
 	// A document just under the limit must still round-trip.
-	doc, err := v.UploadDocument(ctx, UploadDocumentRequest{FileName: "ok.pdf", Data: make([]byte, 1024)})
+	doc, err := v.UploadDocument(ctx, UploadDocumentRequest{TenantID: "gck", FileName: "ok.pdf", Data: make([]byte, 1024)})
 	if err != nil {
 		t.Fatalf("normal upload failed: %v", err)
 	}
-	if _, data, err := v.DownloadDocument(ctx, "", doc.ID, "admin"); err != nil || len(data) != 1024 {
+	if _, data, err := v.DownloadDocument(ctx, "gck", doc.ID, "admin"); err != nil || len(data) != 1024 {
 		t.Fatalf("round trip failed: %v len=%d", err, len(data))
 	}
 }

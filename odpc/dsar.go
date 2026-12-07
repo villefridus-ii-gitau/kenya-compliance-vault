@@ -46,8 +46,13 @@ func NewDSARService(st store.Store, aud *audit.Logger) *DSARService {
 // of the Data Protection (General) Regulations, 2021.
 func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store.DSARRequest, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
+	}
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	req.SubjectID = strings.TrimSpace(req.SubjectID)
+	if req.TenantID == "" {
+		return nil, fmt.Errorf("tenant_id is required")
 	}
 	if strings.TrimSpace(req.SubjectID) == "" {
 		return nil, fmt.Errorf("subject_id is required")
@@ -103,12 +108,18 @@ func (s *DSARService) Submit(ctx context.Context, req SubmitDSARRequest) (*store
 // Complete marks a DSAR as fulfilled with a response summary and optional export payload.
 func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string, exportPayload map[string]any, actorID string) (*store.DSARRequest, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
+	}
+	if strings.TrimSpace(summary) == "" {
+		return nil, fmt.Errorf("completion summary is required")
 	}
 	rec, err := s.store.GetDSAR(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
+	}
+	if rec.Status == store.DSARCompleted || rec.Status == store.DSARRejected {
+		return nil, fmt.Errorf("%w: DSAR %q is already %s", store.ErrConflict, id, rec.Status)
 	}
 	now := time.Now().UTC()
 	rec.Status = store.DSARCompleted
@@ -131,7 +142,7 @@ func (s *DSARService) Complete(ctx context.Context, tenantID, id, summary string
 // Reject marks a DSAR as rejected with a statutory justification (DPA §26 / Reg. 12).
 func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID string) (*store.DSARRequest, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	if strings.TrimSpace(reason) == "" {
@@ -140,6 +151,9 @@ func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID 
 	rec, err := s.store.GetDSAR(ctx, tenantID, id)
 	if err != nil {
 		return nil, err
+	}
+	if rec.Status == store.DSARCompleted || rec.Status == store.DSARRejected {
+		return nil, fmt.Errorf("%w: DSAR %q is already %s", store.ErrConflict, id, rec.Status)
 	}
 	now := time.Now().UTC()
 	rec.Status = store.DSARRejected
@@ -162,10 +176,11 @@ func (s *DSARService) Reject(ctx context.Context, tenantID, id, reason, actorID 
 // portability package for subjectID (Kenya DPA §38 / General Regulations).
 func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subjectID string) (map[string]any, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
-	if strings.TrimSpace(subjectID) == "" {
+	subjectID = strings.TrimSpace(subjectID)
+	if subjectID == "" {
 		return nil, fmt.Errorf("subject_id is required")
 	}
 	filter := store.Filter{TenantID: tenantID, ExactTenant: true, SubjectID: subjectID}
@@ -195,7 +210,7 @@ func (s *DSARService) BuildPortabilityExport(ctx context.Context, tenantID, subj
 // ListOverdue returns open DSARs whose statutory DueAt deadline has passed as of now.
 func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time.Time) ([]*store.DSARRequest, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	all, err := s.store.ListDSARs(ctx, store.Filter{TenantID: tenantID, ExactTenant: true})
@@ -214,7 +229,7 @@ func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time
 // List returns DSAR records matching f.
 func (s *DSARService) List(ctx context.Context, f store.Filter) ([]*store.DSARRequest, error) {
 	ctx = safeCtx(ctx)
-	if s == nil || s.store == nil {
+	if s == nil || storeIsNil(s.store) {
 		return nil, store.ErrNotConfigured
 	}
 	return s.store.ListDSARs(ctx, f)
