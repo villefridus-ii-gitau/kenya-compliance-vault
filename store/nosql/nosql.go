@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -562,7 +563,32 @@ func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPol
 	if pol == nil {
 		return fmt.Errorf("retention policy is required")
 	}
+	if err := s.guardTenantOverwrite(ctx, "retention_policies", pol.ID, pol.TenantID); err != nil {
+		return err
+	}
 	return putDoc(ctx, s.cs(), "retention_policies", pol.ID, pol)
+}
+
+// guardTenantOverwrite rejects replacing a record owned by another tenant
+// when a caller reuses an ID from a different tenant's namespace.
+func (s *Store) guardTenantOverwrite(ctx context.Context, collection, id, tenantID string) error {
+	raw, err := s.cs().Get(ctx, collection, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	var existing struct {
+		TenantID string `json:"tenant_id"`
+	}
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return err
+	}
+	if existing.TenantID != tenantID {
+		return store.ErrConflict
+	}
+	return nil
 }
 func (s *Store) GetRetentionPolicy(ctx context.Context, tenantID, id string) (*store.RetentionPolicy, error) {
 	pol, err := getDoc[store.RetentionPolicy](ctx, s.cs(), "retention_policies", id)
@@ -595,6 +621,9 @@ func (s *Store) ListRetentionPolicies(ctx context.Context, f store.Filter) ([]*s
 func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) error {
 	if lic == nil {
 		return fmt.Errorf("compliance license is required")
+	}
+	if err := s.guardTenantOverwrite(ctx, "licenses", lic.ID, lic.TenantID); err != nil {
+		return err
 	}
 	return putDoc(ctx, s.cs(), "licenses", lic.ID, lic)
 }

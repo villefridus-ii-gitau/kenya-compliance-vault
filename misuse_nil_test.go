@@ -238,3 +238,72 @@ func TestNilContextAndNilReceiverMisuse(t *testing.T) {
 		})
 	}
 }
+
+func TestVaultBackendConflictsAndDialectInference(t *testing.T) {
+	ctx := context.Background()
+	// More than one database backend configured is a loud error, never a
+	// silent winner.
+	if _, err := vault.New(vault.Config{Store: nosql.NewMemoryStore(), DSN: ":memory:"}); err == nil {
+		t.Fatal("Store+DSN must conflict")
+	}
+	if _, err := vault.New(vault.Config{BlobStore: mustMemoryBlobs(t), BlobDir: t.TempDir()}); err == nil {
+		t.Fatal("BlobStore+BlobDir must conflict")
+	}
+	// Dialect inference from DSN scheme.
+	for dsn, want := range map[string]sqlstore.Dialect{
+		"postgres://u:p@h:5432/db": sqlstore.DialectPostgres,
+		"postgresql://u:p@h/db":    sqlstore.DialectPostgres,
+		"mysql://u:p@h/db":         sqlstore.DialectMySQL,
+		":memory:":                 sqlstore.DialectSQLite,
+		"file:app.db":              sqlstore.DialectSQLite,
+		"/tmp/app.db":              sqlstore.DialectSQLite,
+	} {
+		got, err := sqlstore.InferDialectFromDSN(dsn)
+		if err != nil || got != want {
+			t.Fatalf("InferDialectFromDSN(%q) = %q, %v; want %q", dsn, got, err, want)
+		}
+	}
+	if _, err := sqlstore.InferDialectFromDSN("oracle://h/db"); err == nil {
+		t.Fatal("unknown DSN scheme must error")
+	}
+	// A postgres DSN with no dialect must attempt postgres (and fail to
+	// connect), never silently create an SQLite file.
+	if _, err := cv.OpenVault("", "postgres://u:p@127.0.0.1:1/db"); err == nil || !strings.Contains(err.Error(), "postgres") {
+		t.Fatalf("pg DSN without dialect must dial postgres, got %v", err)
+	}
+	_ = ctx
+	// Canonical-spelling dialect aliases resolve; suggestion prefers canonical.
+	for name, want := range map[string]sqlstore.Dialect{
+		"maria-db":    sqlstore.DialectMySQL,
+		"PostgresSQL": sqlstore.DialectPostgres,
+		"postgre-sql": sqlstore.DialectPostgres,
+		"pgsql":       sqlstore.DialectPostgres,
+	} {
+		got, err := sqlstore.NormalizeDialect(name)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeDialect(%q) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if _, err := sqlstore.NormalizeDialect("myssql"); err == nil || !strings.Contains(err.Error(), `"mysql"`) {
+		t.Fatalf("myssql suggestion must be mysql, got %v", err)
+	}
+	// Padded sqlite DSN is trimmed to :memory:, not a literal file.
+	s, err := sqlstore.Open(sqlstore.DialectSQLite, " :memory: ", sqlstore.Options{})
+	if err != nil {
+		t.Fatalf("padded :memory: DSN must work after trim: %v", err)
+	}
+	s.Close()
+	// Over-long table prefix is rejected.
+	if _, err := sqlstore.Open(sqlstore.DialectSQLite, ":memory:", sqlstore.Options{TablePrefix: strings.Repeat("a", 41) + "_"}); err == nil {
+		t.Fatal("over-long table prefix must be rejected")
+	}
+}
+
+func mustMemoryBlobs(t *testing.T) *memory.BlobStore {
+	t.Helper()
+	b, err := memory.NewBlobStore(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

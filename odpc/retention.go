@@ -178,18 +178,25 @@ func (s *RetentionService) DisposeDocument(ctx context.Context, tenantID, docID,
 	if doc.LegalHold {
 		return nil, fmt.Errorf("%w (reason: %s)", ErrLegalHoldActive, doc.LegalHoldReason)
 	}
+	// Policy and blob-store checks run on EVERY call, including resumes of
+	// an already-pending disposal: a pending flag must never become a
+	// shortcut past the anonymize/archive policy gate, and a missing blob
+	// store must be reported before (not after) pending is persisted.
+	if doc.RetentionPolicyID != "" {
+		policy, err := s.store.GetRetentionPolicy(ctx, doc.TenantID, doc.RetentionPolicyID)
+		if err != nil {
+			return nil, fmt.Errorf("resolving disposal policy: %w", err)
+		}
+		if policy.DisposalAction != "delete" && policy.DisposalAction != "" {
+			return nil, ErrDisposalRequiresApplication
+		}
+	}
+	if doc.BlobKey != "" && s.blobs == nil {
+		return nil, fmt.Errorf("document disposal requires a blob store")
+	}
 	if !doc.DisposalPending {
 		if doc.RetainUntil != nil && time.Now().Before(*doc.RetainUntil) {
 			return nil, ErrRetentionActive
-		}
-		if doc.RetentionPolicyID != "" {
-			policy, err := s.store.GetRetentionPolicy(ctx, doc.TenantID, doc.RetentionPolicyID)
-			if err != nil {
-				return nil, fmt.Errorf("resolving disposal policy: %w", err)
-			}
-			if policy.DisposalAction != "delete" && policy.DisposalAction != "" {
-				return nil, ErrDisposalRequiresApplication
-			}
 		}
 		doc.DisposalPending = true
 		if err := store.UpdateDocument(ctx, s.store, doc); err != nil {
@@ -197,9 +204,6 @@ func (s *RetentionService) DisposeDocument(ctx context.Context, tenantID, docID,
 		}
 	}
 	if doc.BlobKey != "" {
-		if s.blobs == nil {
-			return nil, fmt.Errorf("document disposal requires a blob store")
-		}
 		if err := s.blobs.Delete(ctx, doc.BlobKey); err != nil {
 			return nil, err
 		}

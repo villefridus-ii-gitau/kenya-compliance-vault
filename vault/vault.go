@@ -157,6 +157,29 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 	if cfg.BlobDir != "" && isNil(cfg.BlobStore) && len(cfg.EncryptionKey) == 0 {
 		return nil, ErrEncryptionKeyRequired
 	}
+	// Reject conflicting backend configuration instead of silently picking
+	// one: a caller who sets both a custom Store and a DSN (or a SharedSQLDB
+	// and a DSN) believes records land in both places; they would silently
+	// land only in the winner while the loser is never even dialed.
+	cfg.DSN = strings.TrimSpace(cfg.DSN)
+	cfg.AuditDBDSN = strings.TrimSpace(cfg.AuditDBDSN)
+	cfg.BlobDir = strings.TrimSpace(cfg.BlobDir)
+	backends := 0
+	if !isNil(cfg.Store) {
+		backends++
+	}
+	if cfg.SharedSQLDB != nil {
+		backends++
+	}
+	if cfg.DSN != "" {
+		backends++
+	}
+	if backends > 1 {
+		return nil, fmt.Errorf("configure only one database backend (Store, SharedSQLDB, or DSN), not several")
+	}
+	if !isNil(cfg.BlobStore) && cfg.BlobDir != "" {
+		return nil, fmt.Errorf("configure only one blob backend (BlobStore or BlobDir), not both")
+	}
 	// Normalize database provider names up front. Without this a typo such as
 	// "postgress" could be silently ignored by callers that fall back to an
 	// in-memory store, losing all compliance records after a restart.
@@ -181,6 +204,12 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 	if st == nil {
 		switch {
 		case cfg.SharedSQLDB != nil:
+			if cfg.Dialect == "" {
+				cfg.Dialect = inferDialectFromDriver(cfg.SharedSQLDB)
+				if cfg.Dialect == "" {
+					return nil, fmt.Errorf("dialect is required with SharedSQLDB (supported: postgres, mysql, sqlite, sqlserver, oracle)")
+				}
+			}
 			s, err := sqlstore.NewFromStdDB(cfg.SharedSQLDB, sqlstore.Options{
 				Dialect:     cfg.Dialect,
 				TablePrefix: cfg.TablePrefix,
@@ -191,10 +220,9 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 			}
 			st = s
 		case cfg.DSN != "":
+			// Empty dialect is inferred from the DSN by the SQL store (a
+			// postgres:// DSN must never silently become an SQLite file).
 			dialect := cfg.Dialect
-			if dialect == "" {
-				dialect = sqlstore.DialectSQLite
-			}
 			s, err := sqlstore.OpenContext(ctx, dialect, cfg.DSN, sqlstore.Options{
 				Dialect:     dialect,
 				TablePrefix: cfg.TablePrefix,
@@ -213,9 +241,6 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 		audDialect := cfg.AuditDBDialect
 		if audDialect == "" {
 			audDialect = cfg.Dialect
-		}
-		if audDialect == "" {
-			audDialect = sqlstore.DialectSQLite
 		}
 		audStore, err := sqlstore.OpenContext(ctx, audDialect, cfg.AuditDBDSN, sqlstore.Options{
 			Dialect:     audDialect,
@@ -466,6 +491,26 @@ func (v *ComplianceVault) DownloadDocument(ctx context.Context, tenantID, docID,
 		return nil, nil, fmt.Errorf("auditing document download: %w", err)
 	}
 	return doc, data, nil
+}
+
+// inferDialectFromDriver guesses the SQL dialect from a *sql.DB's driver
+// implementation type name. It is only a fallback for shared-DB callers who
+// forgot Dialect; an unrecognized driver yields "" and a loud error.
+func inferDialectFromDriver(db *sql.DB) sqlstore.Dialect {
+	if db == nil || db.Driver() == nil {
+		return ""
+	}
+	name := strings.ToLower(fmt.Sprintf("%T", db.Driver()))
+	switch {
+	case strings.Contains(name, "sqlite"):
+		return sqlstore.DialectSQLite
+	case strings.Contains(name, "pq.") || strings.Contains(name, "postgres"):
+		return sqlstore.DialectPostgres
+	case strings.Contains(name, "mysql"):
+		return sqlstore.DialectMySQL
+	default:
+		return ""
+	}
 }
 
 // isNil detects both a nil interface and an interface holding a typed nil

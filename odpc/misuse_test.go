@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/audit"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/storage/memory"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store/nosql"
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
@@ -267,5 +268,68 @@ func TestBatch3StateAndDateGuards(t *testing.T) {
 		DataCategories: []string{"health_records"},
 	}); err == nil || !errors.Is(err, ErrCrossBorderTransferBlocked) {
 		t.Fatalf("out-of-scope category must block transfer, got %v", err)
+	}
+}
+
+func TestRetentionPolicyCrossTenantOverwriteAndPendingDisposalPolicy(t *testing.T) {
+	_, _, _, _, retention, st := misuseServices()
+	ctx := context.Background()
+
+	if _, err := retention.RegisterPolicy(ctx, &store.RetentionPolicy{
+		ID: "pol1", TenantID: "tenantA", Name: "care", RetentionDays: 30, DisposalAction: "delete",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.RegisterPolicy(ctx, &store.RetentionPolicy{
+		ID: "pol1", TenantID: "tenantB", Name: "care", RetentionDays: 9999, DisposalAction: "archive",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-tenant policy overwrite must conflict, got %v", err)
+	}
+	got, err := st.GetRetentionPolicy(ctx, "tenantA", "pol1")
+	if err != nil || got.RetentionDays != 30 {
+		t.Fatalf("tenantA policy must be untouched: %+v err=%v", got, err)
+	}
+
+	// A DisposalPending document must not bypass an anonymize policy.
+	blobs, err := memory.NewBlobStore(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = blobs.Put(ctx, "documents/doc1", []byte("pdf"))
+	if err := st.SaveDocument(ctx, &store.Document{
+		ID: "doc1", TenantID: "tenantA", BlobKey: "documents/doc1",
+		RetentionPolicyID: "pol1", DisposalPending: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.RegisterPolicy(ctx, &store.RetentionPolicy{
+		ID: "pol2", TenantID: "tenantA", Name: "med", RetentionDays: 30, DisposalAction: "anonymize",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := st.GetDocument(ctx, "tenantA", "doc1")
+	doc.RetentionPolicyID = "pol2"
+	if err := st.SaveDocument(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewRetentionService(st, blobs, audit.NewLogger(st))
+	if _, err := svc.DisposeDocument(ctx, "tenantA", "doc1", "sys"); !errors.Is(err, ErrDisposalRequiresApplication) {
+		t.Fatalf("pending disposal must still honor anonymize policy, got %v", err)
+	}
+	if _, err := blobs.Get(ctx, "documents/doc1"); err != nil {
+		t.Fatalf("blob must survive policy-blocked disposal: %v", err)
+	}
+	// Missing blob store is reported without persisting pending state.
+	doc2 := &store.Document{ID: "doc2", TenantID: "tenantA", BlobKey: "documents/doc2"}
+	if err := st.SaveDocument(ctx, doc2); err != nil {
+		t.Fatal(err)
+	}
+	noBlobs := NewRetentionService(st, nil, audit.NewLogger(st))
+	if _, err := noBlobs.DisposeDocument(ctx, "tenantA", "doc2", "sys"); err == nil {
+		t.Fatal("nil blob store must error")
+	}
+	stored, _ := st.GetDocument(ctx, "tenantA", "doc2")
+	if stored.DisposalPending {
+		t.Fatal("pending must not be persisted when disposal cannot proceed")
 	}
 }

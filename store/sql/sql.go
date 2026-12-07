@@ -39,29 +39,34 @@ const (
 // database providers to the canonical dialect. It lets a config file say
 // "PostgreSQL" or "sqllite" without silently falling back to a different DB.
 var dialectAliases = map[string]string{
-	"postgresql":  string(DialectPostgres),
-	"pg":          string(DialectPostgres),
-	"psql":        string(DialectPostgres),
-	"postgress":   string(DialectPostgres),
-	"post_gres":   string(DialectPostgres),
-	"postres":     string(DialectPostgres),
-	"postgresq":   string(DialectPostgres),
-	"maria":       string(DialectMySQL),
-	"mariadb":     string(DialectMySQL),
-	"my_sql":      string(DialectMySQL),
-	"sqlite3":     string(DialectSQLite),
-	"sqllite":     string(DialectSQLite),
-	"sql_lite":    string(DialectSQLite),
-	"mssql":       string(DialectSQLServer),
-	"ms_sql":      string(DialectSQLServer),
-	"sql_server":  string(DialectSQLServer),
-	"sqlserverdb": string(DialectSQLServer),
-	"ora":         string(DialectOracle),
-	"oracledb":    string(DialectOracle),
-	"oracle_db":   string(DialectOracle),
-	"postgres_db": string(DialectPostgres),
-	"mysql_db":    string(DialectMySQL),
-	"sqlite_db":   string(DialectSQLite),
+	"postgresql":   string(DialectPostgres),
+	"pg":           string(DialectPostgres),
+	"psql":         string(DialectPostgres),
+	"postgress":    string(DialectPostgres),
+	"post_gres":    string(DialectPostgres),
+	"postres":      string(DialectPostgres),
+	"postgresq":    string(DialectPostgres),
+	"maria":        string(DialectMySQL),
+	"mariadb":      string(DialectMySQL),
+	"my_sql":       string(DialectMySQL),
+	"sqlite3":      string(DialectSQLite),
+	"sqllite":      string(DialectSQLite),
+	"sql_lite":     string(DialectSQLite),
+	"mssql":        string(DialectSQLServer),
+	"ms_sql":       string(DialectSQLServer),
+	"sql_server":   string(DialectSQLServer),
+	"sqlserverdb":  string(DialectSQLServer),
+	"ora":          string(DialectOracle),
+	"oracledb":     string(DialectOracle),
+	"oracle_db":    string(DialectOracle),
+	"maria_db":     string(DialectMySQL),
+	"postgre_sql":  string(DialectPostgres),
+	"postgres_sql": string(DialectPostgres),
+	"postgressql":  string(DialectPostgres),
+	"pgsql":        string(DialectPostgres),
+	"postgres_db":  string(DialectPostgres),
+	"mysql_db":     string(DialectMySQL),
+	"sqlite_db":    string(DialectSQLite),
 }
 
 // SupportedDialects lists the canonical dialect names accepted by this package.
@@ -93,10 +98,38 @@ func NormalizeDialect(name string) (Dialect, error) {
 			for _, d := range SupportedDialects() {
 				inv.Allowed = append(inv.Allowed, string(d))
 			}
+			// Prefer a canonical dialect in the suggestion over an alias
+			// ("myssql" guess: "mysql", not the equally-distant "mssql").
+			if inv.Suggestion != "" {
+				if canon := values.Closest(name, inv.Allowed); canon != "" {
+					inv.Suggestion = canon
+				}
+			}
 		}
 		return "", err
 	}
 	return Dialect(resolved), nil
+}
+
+// InferDialectFromDSN guesses the dialect from a DSN's URL scheme
+// (postgres://, mysql://, sqlite flows). A scheme-less DSN is a SQLite file
+// path or ":memory:". An unrecognized scheme is an error rather than a guess.
+func InferDialectFromDSN(dsn string) (Dialect, error) {
+	trimmed := strings.TrimSpace(dsn)
+	i := strings.Index(trimmed, "://")
+	if i < 0 {
+		return DialectSQLite, nil
+	}
+	switch strings.ToLower(trimmed[:i]) {
+	case "postgres", "postgresql", "pgsql":
+		return DialectPostgres, nil
+	case "mysql", "mariadb":
+		return DialectMySQL, nil
+	case "sqlite", "sqlite3", "file":
+		return DialectSQLite, nil
+	default:
+		return "", fmt.Errorf("cannot infer SQL dialect from DSN scheme %q in %q (set the dialect explicitly: postgres, mysql, sqlite)", trimmed[:i], dsn)
+	}
 }
 
 // Options configures SQL store dialect, table prefix, and optional schema isolation.
@@ -158,7 +191,7 @@ var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func normalizeOptions(opts Options) (Options, error) {
 	if opts.Dialect == "" {
-		opts.Dialect = DialectPostgres
+		return opts, fmt.Errorf("SQL dialect is required (supported: postgres, mysql, sqlite, sqlserver, oracle)")
 	} else {
 		normalized, err := NormalizeDialect(string(opts.Dialect))
 		if err != nil {
@@ -169,11 +202,19 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "kcv_"
 	}
+	// Cap the prefix so prefix+base always fits PostgreSQL's 63-byte
+	// identifier limit (which truncates silently, colliding long prefixes).
+	if len(opts.TablePrefix) > 40 {
+		return opts, fmt.Errorf("invalid table prefix %q: at most 40 characters", opts.TablePrefix)
+	}
 	if !safeIdent.MatchString(opts.TablePrefix) {
 		return opts, fmt.Errorf("invalid table prefix %q", opts.TablePrefix)
 	}
 	if opts.SchemaName != "" && !safeIdent.MatchString(opts.SchemaName) {
 		return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
+	}
+	if opts.SchemaName != "" && opts.Dialect == DialectSQLite {
+		return opts, fmt.Errorf("schema_name is not supported for sqlite (tables are created in the main schema)")
 	}
 	return opts, nil
 }
@@ -202,7 +243,8 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 // OpenContext opens and pings a dedicated compliance database using ctx.
 func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options) (*Store, error) {
 	ctx = safeCtx(ctx)
-	if strings.TrimSpace(dsn) == "" {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
 		return nil, fmt.Errorf("dsn is required for a dedicated SQL store (use \":memory:\" for an ephemeral SQLite database)")
 	}
 	// A dialect passed positionally used to silently overwrite
@@ -211,12 +253,27 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 	if dialect != "" && opts.Dialect != "" {
 		pos, errPos := NormalizeDialect(string(dialect))
 		opt, errOpt := NormalizeDialect(string(opts.Dialect))
-		if errPos == nil && errOpt == nil && pos != opt {
+		if errPos != nil {
+			return nil, errPos
+		}
+		if errOpt != nil {
+			return nil, errOpt
+		}
+		if pos != opt {
 			return nil, fmt.Errorf("conflicting SQL dialects: argument %q vs Options.Dialect %q", pos, opt)
 		}
 	}
 	if dialect == "" {
 		dialect = opts.Dialect
+	}
+	if dialect == "" {
+		// Infer from the DSN scheme so a postgres:// DSN without an explicit
+		// dialect cannot silently land in an SQLite file named after the URL.
+		inferred, ierr := InferDialectFromDSN(dsn)
+		if ierr != nil {
+			return nil, ierr
+		}
+		dialect = inferred
 	}
 	opts.Dialect = dialect
 	cleanOpts, err := normalizeOptions(opts)
@@ -965,11 +1022,42 @@ func (s *Store) ListTransfers(ctx context.Context, f store.Filter) ([]*store.Cro
 	return listByWhere[store.CrossBorderTransfer](ctx, s, "transfers", conds, args, "id ASC", f)
 }
 
+// existingTenantID returns the tenant owning row id in table, if any.
+func (s *Store) existingTenantID(ctx context.Context, table, id string) (string, bool, error) {
+	q := "SELECT tenant_id FROM " + s.table(table) + " WHERE " + s.eq("id", 1)
+	var tenant string
+	err := s.db.QueryRowContext(ctx, q, id).Scan(&tenant)
+	if errors.Is(err, stdsql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return tenant, true, nil
+}
+
+// guardTenantOverwrite rejects replacing a record owned by another tenant:
+// upserts keyed only on id would silently move policies/licences across
+// tenants when a caller reuses an ID from another tenant's namespace.
+func (s *Store) guardTenantOverwrite(ctx context.Context, table, id, tenantID string) error {
+	owner, exists, err := s.existingTenantID(ctx, table, id)
+	if err != nil {
+		return err
+	}
+	if exists && owner != tenantID {
+		return store.ErrConflict
+	}
+	return nil
+}
+
 func (s *Store) SaveRetentionPolicy(ctx context.Context, pol *store.RetentionPolicy) error {
 	if pol == nil {
 		return fmt.Errorf("retention policy is required")
 	}
 	if err := s.ready(); err != nil {
+		return err
+	}
+	if err := s.guardTenantOverwrite(ctx, "retention_policies", pol.ID, pol.TenantID); err != nil {
 		return err
 	}
 	b, err := json.Marshal(pol)
@@ -1002,6 +1090,9 @@ func (s *Store) SaveLicense(ctx context.Context, lic *store.ComplianceLicense) e
 		return fmt.Errorf("compliance license is required")
 	}
 	if err := s.ready(); err != nil {
+		return err
+	}
+	if err := s.guardTenantOverwrite(ctx, "licenses", lic.ID, lic.TenantID); err != nil {
 		return err
 	}
 	b, err := json.Marshal(lic)
