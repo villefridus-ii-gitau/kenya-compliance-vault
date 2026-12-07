@@ -60,6 +60,48 @@ type TransferEvidenceResolver func(context.Context, odpc.EvaluateTransferRequest
 // webhooks) to protect the process from memory exhaustion via oversized input.
 const MaxRequestBodyBytes int64 = 32 << 20 // 32 MiB
 
+// boundedBody caps a request body at limit bytes, returning
+// *http.MaxBytesError past the cap. It deliberately avoids
+// http.MaxBytesReader: the stdlib implementation on affected toolchains
+// (GO-2026-6859) races on response headers when the limit trips.
+type boundedBody struct {
+	r         io.Reader
+	limit     int64
+	remaining int64
+}
+
+func newBoundedBody(r io.Reader, limit int64) *boundedBody {
+	return &boundedBody{r: r, limit: limit, remaining: limit}
+}
+
+func (b *boundedBody) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			b.remaining = -1
+			return 0, &http.MaxBytesError{Limit: b.limit}
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrNoProgress
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *boundedBody) Close() error {
+	if c, ok := b.r.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
 func isTooLarge(err error) bool {
 	var maxErr *http.MaxBytesError
 	return errors.As(err, &maxErr)
@@ -269,7 +311,9 @@ type Server struct {
 	tokenizer        *redaction.Tokenizer
 }
 
-// NewServer constructs an HTTP Server bound to v.
+// NewServer constructs an HTTP Server bound to v. A nil v is tolerated at
+// construction time: the returned server answers every request with 503
+// ("compliance vault server is not configured") instead of panicking.
 func NewServer(v *vault.ComplianceVault) *Server {
 	s := &Server{
 		Vault:  v,
@@ -354,7 +398,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.NoBody
 	}
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+		r.Body = newBoundedBody(r.Body, MaxRequestBodyBytes)
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -859,7 +903,7 @@ func (s *Server) handleSignuDocWebhook(w http.ResponseWriter, r *http.Request) {
 	if !postOnly(w, r) {
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, esign.MaxWebhookBytes))
+	body, err := io.ReadAll(newBoundedBody(r.Body, esign.MaxWebhookBytes))
 	if err != nil {
 		writeDecodeError(w, err)
 		return

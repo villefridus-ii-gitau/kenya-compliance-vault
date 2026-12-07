@@ -169,6 +169,6 @@ node --test sdk/typescript/index.test.ts sdk/typescript/misuse.test.ts
 (cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests -v)
 ```
 
-Use a patched Go 1.26 or newer toolchain. The storage conformance suite
+Use the Go 1.27.4 or newer toolchain pinned in `go.mod` (the `toolchain` directive guarantees a patched stdlib, e.g. for GO-2026-6859 in net/http). The storage conformance suite
 accepts PostgreSQL and MySQL/MariaDB DSNs for disposable test databases.
 [Build and test instructions](docs/architecture.md#building-and-testing)

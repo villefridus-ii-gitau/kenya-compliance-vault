@@ -11,9 +11,13 @@ fix. Use `errors.Is(err, cv.Err...)` in Go where a sentinel is named.
 | `dsn is required for a dedicated SQL store (use ":memory:" ...)` | `Open` called with an empty DSN | Supply a DSN, or use `NewMemoryVault` / `":memory:"` |
 | `nil *sql.DB` | `SharedSQLDB` is nil | Pass a real `*sql.DB` or omit it to use another mode |
 | `invalid table prefix "..."` / `invalid schema name "..."` | Prefix/schema contains characters outside `[A-Za-z_][A-Za-z0-9_]*` | Use a safe identifier such as `kcv_` or `compliance` |
-| `AES-256 key must be exactly 32 bytes` | Wrong `EncryptionKey` length | Supply 32 bytes or leave empty |
+| `AES-256 key must be exactly 32 bytes: got N bytes (expected 32 raw bytes, or hex/base64 encoding of a 32-byte key)` | Wrong `EncryptionKey` length | Supply 32 raw bytes, a 64-char hex key, or a 44-char base64 key |
 | `invalid Ed25519 signing key: ...` | Wrong key size or mismatched public/private pair | Use `GenerateSigningKeyPair`, or pass only the private key |
-| `store backend is not configured` | `NewSplitStore`/`nosql.NewStore` received nil | Pass a real backend; nil is replaced by a stub that returns this error |
+| `store backend is not configured` | `NewSplitStore`/`nosql.NewStore` received nil, a typed-nil store was passed onward, or a zero-value vault/store was used | Pass a real backend; nil is replaced by a stub that returns this error instead of panicking |
+| `configure only one database backend (Store, SharedSQLDB, or DSN), not several` | Contradictory vault backends set | Set exactly one of `Store`, `SharedSQLDB`, `DSN` |
+| `conflicting SQL dialects: argument ... vs Options.Dialect ...` | Positional dialect and `Options.Dialect` disagree | Set the same dialect in both places (or only one) |
+| `SQL dialect is required (supported: ...)` | Shared-DB mode without a dialect and an unrecognized driver | Set `Config.Dialect` explicitly |
+| `schema_name is not supported for sqlite` | `SchemaName` set with the SQLite dialect | Drop `SchemaName` for SQLite or switch dialect |
 | `audit logger is not configured` | `NewLogger(nil)` used | Construct the logger with a store |
 | `--db-dsn or KCV_DB_DSN conflicts with --db-dialect memory` | Contradictory CLI configuration | Clear the DSN or choose a persistent dialect |
 | `migrate requires a persistent --db-dialect` | `migrate --db-dialect memory` | Use sqlite/postgres/mysql |
@@ -40,6 +44,12 @@ fix. Use `errors.Is(err, cv.Err...)` in Go where a sentinel is named.
 | `document cannot be disposed while under active legal hold (reason: ...)` | Legal hold still active | Release the hold first |
 | HTTP `413 request body too large` | Body over 32 MiB | Reduce the payload |
 | HTTP `400 unexpected trailing JSON data` | Two JSON values in one request body | Send a single JSON object |
+| HTTP `400 json: unknown field "subject_typ" — did you mean "subject_type"?` | Misspelled JSON field name (silently defaulted before) | Fix the field name; unknown fields are rejected on every endpoint |
+| HTTP `400 duplicate JSON field "tenant_id"` | Same key twice in one JSON object | Send each field once |
+| HTTP `400 request body is required (expected a JSON object)` | Empty POST body | Send a JSON object body |
+| HTTP `400 unknown query parameter "statuss" — did you mean "status"?` | Typo'd/unsupported list query parameter | Fix the parameter name |
+| HTTP `400 invalid status "grantd" ... did you mean "granted"?` | Misspelled list status filter | Use a canonical status value |
+| HTTP `400 Content-Type must be application/json` | JSON endpoint called with another content type | Send `Content-Type: application/json` |
 
 ## Consent, DSAR, breach and transfer
 
@@ -49,7 +59,9 @@ fix. Use `errors.Is(err, cv.Err...)` in Go where a sentinel is named.
 | `minor consent requires guardian_id, guardian_name, and guardian_relation` | Minor consent without guardian proof | Verify the guardian and add all three fields |
 | `invalid DSAR right_type ... did you mean ...` | Misspelled right | Use an allowed right or alias |
 | `rejection reason is required under ODPC regulations` | `Reject` called without reason | Provide a statutory justification |
-| `breach title is required` / `affected_count must not be negative` | Invalid breach input | Fix the field |
+| `breach title is required` / `breach description is required` / `affected_count must not be negative` | Invalid breach input | Fix the field |
+| `discovered_at must not be in the future` | Breach discovery time in the future (would push 48h/72h deadlines out) | Correct the timestamp (5 minutes of clock skew is allowed) |
+| `tenant_id is required` | Upload/consent/DSAR/breach/transfer/policy calls without a tenant | Supply the owning tenant; empty-tenant records are rejected |
 | `invalid risk_level ...` | Unrecognized risk value | Use low/medium/high/critical |
 | `destination_country is required` | Missing destination | Supply an ISO-like code |
 | `sensitive transfers require a safeguards_reference` | Missing safeguards evidence | Supply a reference to confirmed safeguards |

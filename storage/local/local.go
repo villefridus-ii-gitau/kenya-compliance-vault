@@ -43,7 +43,8 @@ func safeCtx(ctx context.Context) context.Context {
 }
 
 func NewBlobStore(rootDir string, aesKey []byte) (*BlobStore, error) {
-	if strings.TrimSpace(rootDir) == "" {
+	rootDir = strings.TrimSpace(rootDir)
+	if rootDir == "" {
 		return nil, fmt.Errorf("blob directory is required")
 	}
 	if len(aesKey) != 0 {

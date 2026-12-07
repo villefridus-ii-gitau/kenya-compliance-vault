@@ -1,6 +1,7 @@
 package api
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,5 +154,26 @@ func TestQueryParamsValidated(t *testing.T) {
 	rec = get("/v1/licenses/expiring?tenant_id=t1")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"expiring_licenses":[]`) {
 		t.Fatalf("empty expiring licenses must be [], got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBoundedBodyLimitSemantics(t *testing.T) {
+	body := newBoundedBody(strings.NewReader("hello world"), 5)
+	data, err := io.ReadAll(body)
+	if !isTooLarge(err) {
+		t.Fatalf("expected MaxBytesError past limit, got data=%q err=%v", data, err)
+	}
+	if string(data) != "hello" {
+		t.Fatalf("expected first 5 bytes before error, got %q", data)
+	}
+	body = newBoundedBody(strings.NewReader("hi"), 5)
+	data, err = io.ReadAll(body)
+	if err != nil || string(data) != "hi" {
+		t.Fatalf("under-limit body must read cleanly: %q err=%v", data, err)
+	}
+	body = newBoundedBody(strings.NewReader("hello"), 5)
+	data, err = io.ReadAll(body)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("at-limit body must read cleanly: %q err=%v", data, err)
 	}
 }
