@@ -632,7 +632,7 @@ func (s *Store) tenantFilter(f store.Filter) ([]string, []any) {
 }
 
 func listByWhere[T any](ctx context.Context, s *Store, tableName string, conds []string, args []any, orderBy string, f store.Filter) ([]*T, error) {
-	var out []*T
+	out := []*T{}
 	err := walkByWhere(ctx, s, tableName, conds, args, orderBy, f, func(item *T) error {
 		out = append(out, item)
 		return nil

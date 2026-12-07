@@ -146,7 +146,7 @@ func (s *RetentionService) ListDueForDisposal(ctx context.Context, tenantID stri
 	if err != nil {
 		return nil, err
 	}
-	var due []*store.Document
+	due := []*store.Document{}
 	for _, d := range docs {
 		if d.DisposedAt != nil || d.LegalHold {
 			continue
@@ -254,7 +254,7 @@ func (s *RetentionService) ListExpiringLicenses(ctx context.Context, tenantID st
 		return nil, fmt.Errorf("days must be no more than %d", MaxRetentionDays)
 	}
 	cutoff := now.AddDate(0, 0, withinDays)
-	var out []*store.ComplianceLicense
+	out := []*store.ComplianceLicense{}
 	for _, l := range all {
 		if l.Status == "revoked" {
 			continue

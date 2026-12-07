@@ -354,9 +354,13 @@ func (v *ComplianceVault) UploadDocument(ctx context.Context, req UploadDocument
 		}
 		req.Classification = store.DataClassification(class)
 	}
+	req.FileName = strings.TrimSpace(req.FileName)
 	if req.ContentType == "" {
 		req.ContentType = "application/pdf"
 	}
+	// A whitespace-only category would orphan the document (matching neither
+	// "general" nor any retention policy), so trim before defaulting.
+	req.Category = strings.TrimSpace(req.Category)
 	if req.Category == "" {
 		req.Category = "general"
 	}

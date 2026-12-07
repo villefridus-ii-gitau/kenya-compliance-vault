@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/villefridus-ii-gitau/kenya-compliance-vault/store"
+	"github.com/villefridus-ii-gitau/kenya-compliance-vault/values"
 )
 
 type identityKey struct{}
@@ -22,7 +25,9 @@ func WithIdentity(ctx context.Context, tenantID, actorID string) context.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, identityKey{}, identity{tenantID: tenantID, actorID: actorID})
+	// Trim so a padded host-supplied identity (" tenant\n" from an env var)
+	// lands in the same tenant namespace as the trimmed value SDKs send.
+	return context.WithValue(ctx, identityKey{}, identity{tenantID: strings.TrimSpace(tenantID), actorID: strings.TrimSpace(actorID)})
 }
 
 func (i identity) valid() bool {
@@ -39,7 +44,8 @@ func (s *Server) scope(w http.ResponseWriter, r *http.Request, tenantID *string,
 		writeError(w, http.StatusBadRequest, "only one tenant_id is allowed")
 		return false
 	}
-	qTenant := query.Get("tenant_id")
+	*tenantID = strings.TrimSpace(*tenantID)
+	qTenant := strings.TrimSpace(query.Get("tenant_id"))
 	trusted, bound := r.Context().Value(identityKey{}).(identity)
 	if bound {
 		if !trusted.valid() {
@@ -83,6 +89,10 @@ func (s *Server) listFilter(w http.ResponseWriter, r *http.Request) (store.Filte
 		return f, false
 	}
 	q := r.URL.Query()
+	if len(q["limit"]) > 1 || len(q["offset"]) > 1 {
+		writeError(w, http.StatusBadRequest, "only one limit/offset is allowed")
+		return f, false
+	}
 	if q.Has("limit") {
 		limit, err := strconv.Atoi(q.Get("limit"))
 		if err != nil || limit < 1 || limit > 500 {
@@ -134,4 +144,55 @@ func postOnly(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// queryGuard rejects unknown or duplicated query parameters on list-style
+// endpoints. A typo such as ?statuss=granted would otherwise silently drop
+// the filter and return an unfiltered (over-broad) result set.
+func (s *Server) queryGuard(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query parameters")
+		return false
+	}
+	set := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		set[name] = true
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !set[k] {
+			msg := "unknown query parameter " + strconv.Quote(k)
+			if sug := values.Closest(k, allowed); sug != "" {
+				msg += fmt.Sprintf(" — did you mean %q?", sug)
+			}
+			writeError(w, http.StatusBadRequest, msg)
+			return false
+		}
+		if len(q[k]) > 1 {
+			writeError(w, http.StatusBadRequest, "only one "+k+" is allowed")
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalQueryValue normalizes a query enum (typically status) tolerating
+// case/whitespace/aliases and rejecting typos with a suggestion instead of
+// silently returning an empty list. It returns ("", true) when absent.
+func canonicalQueryValue(w http.ResponseWriter, r *http.Request, param string, allowed ...string) (string, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(param))
+	if raw == "" {
+		return "", true
+	}
+	resolved, err := values.OneOf(param, raw, allowed...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return "", false
+	}
+	return resolved, true
 }

@@ -202,7 +202,7 @@ func (s *DSARService) ListOverdue(ctx context.Context, tenantID string, now time
 	if err != nil {
 		return nil, err
 	}
-	var overdue []*store.DSARRequest
+	overdue := []*store.DSARRequest{}
 	for _, r := range all {
 		if (r.Status == store.DSARReceived || r.Status == store.DSARInReview) && now.After(r.DueAt) {
 			overdue = append(overdue, r)
