@@ -16,8 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            go: '1.26.x'
+          # No 1.26.x leg: go.mod pins toolchain go1.27.4 (patched stdlib,
+          # e.g. GO-2026-6859) and GOTOOLCHAIN=local below forbids upgrades,
+          # so older toolchains cannot build the module.
           - os: ubuntu-latest
             go: '1.27.x'
           - os: macos-latest
@@ -35,6 +36,7 @@ jobs:
           go-version: ${{ matrix.go }}
           check-latest: true
       - run: go mod verify
+      - run: go build ./...
       - run: go vet ./...
       - run: go run ./cmd/migrationguard migrations store/sql
       - run: go test -count=1 ./...
@@ -51,6 +53,8 @@ jobs:
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - if: runner.os == 'Linux' && matrix.go == '1.27.x'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+      - if: runner.os == 'Linux' && matrix.go == '1.27.x'
+        run: go test -run '^$' -bench . -benchtime 100x ./audit/ ./redaction/
 
   sql:
     runs-on: ubuntu-latest
