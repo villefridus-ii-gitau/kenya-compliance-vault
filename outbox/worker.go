@@ -87,7 +87,8 @@ func (w *Worker) Register(kind string, handler Handler) error {
 	if w == nil {
 		return errors.New("outbox worker is not configured")
 	}
-	if strings.TrimSpace(kind) == "" || handler == nil {
+	kind = strings.TrimSpace(kind)
+	if kind == "" || handler == nil {
 		return errors.New("kind and handler are required")
 	}
 	w.mu.Lock()
@@ -169,7 +170,11 @@ func (w *Worker) RunOnce(ctx context.Context) (Result, error) {
 
 // Run drains jobs every interval until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context, interval time.Duration) error {
-	ctx = safeCtx(ctx)
+	// Run needs a cancellable context: a nil context can never be cancelled,
+	// so substituting a background context would loop forever. Fail loudly.
+	if ctx == nil {
+		return errors.New("outbox worker Run requires a non-nil cancellable context")
+	}
 	if w == nil {
 		return ErrLeaseStoreRequired
 	}
@@ -201,6 +206,9 @@ func (w *Worker) Run(ctx context.Context, interval time.Duration) error {
 }
 
 func (w *Worker) execute(ctx context.Context, st store.LeasedOutboxStore, job *store.OutboxJob) (bool, error) {
+	if job == nil {
+		return false, errors.New("outbox job is nil")
+	}
 	w.mu.RLock()
 	handler, ok := w.handlers[job.Kind]
 	w.mu.RUnlock()

@@ -19,7 +19,10 @@ type Finding struct {
 	Reason string
 }
 
-func (f Finding) String() string {
+func (f *Finding) String() string {
+	if f == nil {
+		return "<nil finding>"
+	}
 	return fmt.Sprintf("%s:%d: %s (%s)", f.File, f.Line, f.SQL, f.Reason)
 }
 
@@ -27,6 +30,9 @@ var destructive = regexp.MustCompile(`(?i)\b(drop\s+(table|column|database|schem
 
 // Check scans a single migration stream for unannotated destructive SQL.
 func Check(r io.Reader, file string) ([]Finding, error) {
+	if r == nil {
+		return nil, fmt.Errorf("migration reader is required")
+	}
 	var findings []Finding
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)

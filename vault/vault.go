@@ -151,8 +151,14 @@ func NewContext(ctx context.Context, cfg Config) (*ComplianceVault, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(cfg.EncryptionKey) != 0 && len(cfg.EncryptionKey) != 32 {
-		return nil, fmt.Errorf("%w: got %d bytes", crypto.ErrInvalidKeySize, len(cfg.EncryptionKey))
+	if len(cfg.EncryptionKey) != 0 {
+		// Accept hex/base64-encoded 32-byte keys as well as raw bytes: pasting
+		// a generated key string is the most common key-size mistake.
+		normalized, err := crypto.NormalizeAESKey(cfg.EncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		cfg.EncryptionKey = normalized
 	}
 	if cfg.BlobDir != "" && isNil(cfg.BlobStore) && len(cfg.EncryptionKey) == 0 {
 		return nil, ErrEncryptionKeyRequired

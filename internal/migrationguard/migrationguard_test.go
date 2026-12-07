@@ -58,6 +58,6 @@ func TestCheckReportsMultipleFindings(t *testing.T) {
 func TestFindingString(t *testing.T) {
 	f := Finding{File: "m/1.sql", Line: 7, SQL: "DROP TABLE", Reason: "review"}
 	if !strings.Contains(f.String(), "m/1.sql:7") {
-		t.Fatalf("unexpected finding text: %s", f)
+		t.Fatalf("unexpected finding text: %s", &f)
 	}
 }

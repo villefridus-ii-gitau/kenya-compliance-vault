@@ -1,8 +1,10 @@
 package esign
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -292,5 +294,28 @@ func TestWebhookStateMachineRejectsOutOfOrderAndBareCompletion(t *testing.T) {
 	}
 	if env.Status != store.EnvelopeCompleted {
 		t.Fatalf("envelope must be completed, got %q", env.Status)
+	}
+}
+
+func TestEngineAcceptsHexAndBase64SigningKeys(t *testing.T) {
+	st := nosql.NewMemoryStore()
+	blobs, _ := memory.NewBlobStore(nil)
+	pub, priv, err := crypto.GenerateSigningKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hexPub := ed25519.PublicKey([]byte(hex.EncodeToString(pub)))
+	hexPriv := ed25519.PrivateKey([]byte(hex.EncodeToString(priv.Seed())))
+	eng, err := NewEngine(st, blobs, nil, "test", hexPub, hexPriv)
+	if err != nil {
+		t.Fatalf("hex seed/pubkey must be accepted: %v", err)
+	}
+	if !bytes.Equal(eng.pubKey, pub) {
+		t.Fatal("hex pubkey not decoded to the raw key")
+	}
+	// Raw key still wins over hex reinterpretation.
+	eng2, err := NewEngine(st, blobs, nil, "test", pub, priv)
+	if err != nil || !bytes.Equal(eng2.pubKey, pub) {
+		t.Fatalf("raw keys must keep working: %v", err)
 	}
 }

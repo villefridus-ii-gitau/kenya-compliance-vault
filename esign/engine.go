@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -277,7 +279,51 @@ func NewEngine(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID
 }
 
 // NewEngineWithVerifier constructs an engine that can verify non-link signing proofs.
+// coerceSigningKeys accepts hex/base64 encodings of Ed25519 keys (the forms
+// key generators and config files actually emit) in addition to raw bytes:
+// a 32-byte public key as 64 hex chars or 44 base64 chars, a private key as
+// 128 hex chars, 88 base64 chars, a 44-char base64 seed, or a 64-char hex
+// seed. Raw interpretations always win when they are valid, so a genuinely
+// raw key is never reinterpreted.
+func coerceSigningKeys(pub ed25519.PublicKey, priv ed25519.PrivateKey) (ed25519.PublicKey, ed25519.PrivateKey) {
+	decode := func(s string, want int) []byte {
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			if dec, err := enc.DecodeString(s); err == nil && len(dec) == want {
+				return dec
+			}
+		}
+		if dec, err := hex.DecodeString(s); err == nil && len(dec) == want {
+			return dec
+		}
+		return nil
+	}
+	if len(pub) != ed25519.PublicKeySize && len(pub) > 0 {
+		if dec := decode(string(pub), ed25519.PublicKeySize); dec != nil {
+			pub = ed25519.PublicKey(dec)
+		}
+	}
+	if len(priv) != ed25519.PrivateKeySize && len(priv) > 0 {
+		if dec := decode(string(priv), ed25519.PrivateKeySize); dec != nil {
+			priv = ed25519.PrivateKey(dec)
+		} else if dec := decode(string(priv), ed25519.SeedSize); dec != nil {
+			priv = ed25519.NewKeyFromSeed(dec)
+		}
+	}
+	// A 64-byte value that is hex for a 32-byte seed (and not a valid raw
+	// private key encoding) is treated as the seed.
+	if len(priv) == ed25519.PrivateKeySize {
+		canonical := ed25519.NewKeyFromSeed(priv.Seed())
+		if !bytes.Equal(priv, canonical) {
+			if dec, err := hex.DecodeString(string(priv)); err == nil && len(dec) == ed25519.SeedSize {
+				priv = ed25519.NewKeyFromSeed(dec)
+			}
+		}
+	}
+	return pub, priv
+}
+
 func NewEngineWithVerifier(st store.Store, blobs storage.BlobStore, aud *audit.Logger, keyID string, pub ed25519.PublicKey, priv ed25519.PrivateKey, verify SignerVerifier) (*Engine, error) {
+	pub, priv = coerceSigningKeys(pub, priv)
 	if isNilValue(st) || isNilValue(blobs) {
 		return nil, fmt.Errorf("esign.Engine requires a store and a blob store")
 	}

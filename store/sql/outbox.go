@@ -61,7 +61,13 @@ func (s *Store) EnqueueOutbox(ctx context.Context, job *store.OutboxJob) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if job == nil || strings.TrimSpace(job.ID) == "" || strings.TrimSpace(job.Kind) == "" {
+	// Trim identifiers at ingress so a padded Kind still matches the
+	// handler registered for the unpadded kind.
+	job.ID = strings.TrimSpace(job.ID)
+	job.TenantID = strings.TrimSpace(job.TenantID)
+	job.Kind = strings.TrimSpace(job.Kind)
+	job.IdempotencyKey = strings.TrimSpace(job.IdempotencyKey)
+	if job.ID == "" || job.Kind == "" {
 		return errors.New("outbox job requires id and kind")
 	}
 	if job.IdempotencyKey == "" {
@@ -228,6 +234,9 @@ func (s *Store) CompleteOutbox(ctx context.Context, id string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(id) == "" {
+		return errors.New("outbox job id is required")
+	}
 	return s.finishOutbox(ctx, id, 0, time.Time{}, store.OutboxDone, time.Time{}, "")
 }
 
@@ -246,6 +255,9 @@ func (s *Store) CompleteOutboxLease(ctx context.Context, id string, attempt int,
 func (s *Store) FailOutbox(ctx context.Context, id string, status store.OutboxStatus, next time.Time, lastError string) error {
 	if err := s.ready(); err != nil {
 		return err
+	}
+	if strings.TrimSpace(id) == "" {
+		return errors.New("outbox job id is required")
 	}
 	return s.failOutbox(ctx, id, 0, time.Time{}, status, next, lastError)
 }

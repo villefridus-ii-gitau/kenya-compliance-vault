@@ -36,6 +36,30 @@ var ErrTokenTooLarge = errors.New("requested random token is too large")
 // cannot trigger a multi-gigabyte allocation.
 const maxTokenBytes = 1 << 20
 
+// NormalizeAESKey resolves a caller-supplied AES key to its raw 32 bytes.
+// A raw 32-byte key is used as-is; the common encodings people paste from
+// key generators are also accepted — 64 hex characters or a 44-character
+// base64 value (standard, raw, or URL-safe) decoding to 32 bytes. Anything
+// else is ErrInvalidKeySize.
+func NormalizeAESKey(key []byte) ([]byte, error) {
+	switch len(key) {
+	case 32:
+		return append([]byte(nil), key...), nil
+	case 64:
+		if dec, err := hex.DecodeString(strings.TrimSpace(string(key))); err == nil && len(dec) == 32 {
+			return dec, nil
+		}
+	case 43, 44: // 44 = padded base64, 43 = raw (unpadded) base64 of 32 bytes
+		s := strings.TrimSpace(string(key))
+		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			if dec, err := enc.DecodeString(s); err == nil && len(dec) == 32 {
+				return dec, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("%w: got %d bytes (expected 32 raw bytes, or hex/base64 encoding of a 32-byte key)", ErrInvalidKeySize, len(key))
+}
+
 // GenerateAESKey returns a cryptographically random 32-byte AES-256 key.
 func GenerateAESKey() ([]byte, error) {
 	key := make([]byte, 32)
@@ -47,9 +71,11 @@ func GenerateAESKey() ([]byte, error) {
 
 // EncryptAESGCM encrypts plaintext using AES-256-GCM with a random 12-byte nonce prepended.
 func EncryptAESGCM(key, plaintext []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, ErrInvalidKeySize
+	normalized, err := NormalizeAESKey(key)
+	if err != nil {
+		return nil, err
 	}
+	key = normalized
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -67,9 +93,11 @@ func EncryptAESGCM(key, plaintext []byte) ([]byte, error) {
 
 // DecryptAESGCM decrypts a ciphertext produced by EncryptAESGCM.
 func DecryptAESGCM(key, ciphertext []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, ErrInvalidKeySize
+	normalized, err := NormalizeAESKey(key)
+	if err != nil {
+		return nil, err
 	}
+	key = normalized
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -98,7 +126,10 @@ func SHA256Hex(data []byte) string {
 
 // RandomToken generates a URL-safe hex token of nBytes random bytes.
 func RandomToken(nBytes int) (string, error) {
-	if nBytes <= 0 {
+	if nBytes < 0 {
+		return "", fmt.Errorf("token size must not be negative (got %d bytes)", nBytes)
+	}
+	if nBytes == 0 {
 		nBytes = 24
 	}
 	if nBytes > maxTokenBytes {
@@ -187,11 +218,28 @@ func VerifyEd25519(pub ed25519.PublicKey, payload []byte, sigB64 string) bool {
 	if len(pub) != ed25519.PublicKeySize {
 		return false
 	}
-	rawSig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigB64))
-	if err != nil || len(rawSig) != ed25519.SignatureSize {
+	rawSig, ok := decodeSignature(sigB64)
+	if !ok {
 		return false
 	}
 	return ed25519.Verify(pub, payload, rawSig)
+}
+
+// decodeSignature accepts the encodings external systems actually emit:
+// standard/raw/URL-safe base64 (padded or not) and hex.
+func decodeSignature(sig string) ([]byte, bool) {
+	s := strings.TrimSpace(sig)
+	if len(s) == ed25519.SignatureSize*2 {
+		if dec, err := hex.DecodeString(s); err == nil && len(dec) == ed25519.SignatureSize {
+			return dec, true
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if dec, err := enc.DecodeString(s); err == nil && len(dec) == ed25519.SignatureSize {
+			return dec, true
+		}
+	}
+	return nil, false
 }
 
 // SignWebhookHMAC computes a lowercase hex HMAC-SHA256 signature for webhook payloads.
@@ -209,12 +257,17 @@ func VerifyWebhookHMAC(secret string, body []byte, sig string) bool {
 	for _, prefix := range []string{"sha256=", "SHA256=", "Sha256=", "sha256:", "SHA256:"} {
 		clean = strings.TrimPrefix(clean, prefix)
 	}
-	got, err := hex.DecodeString(clean)
-	if err != nil {
-		return false
-	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
 	expected := mac.Sum(nil)
-	return hmac.Equal(got, expected)
+	if got, err := hex.DecodeString(clean); err == nil && hmac.Equal(got, expected) {
+		return true
+	}
+	// Some providers send the same HMAC base64-encoded instead of hex.
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if got, err := enc.DecodeString(clean); err == nil && hmac.Equal(got, expected) {
+			return true
+		}
+	}
+	return false
 }

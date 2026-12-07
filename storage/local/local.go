@@ -46,8 +46,12 @@ func NewBlobStore(rootDir string, aesKey []byte) (*BlobStore, error) {
 	if strings.TrimSpace(rootDir) == "" {
 		return nil, fmt.Errorf("blob directory is required")
 	}
-	if len(aesKey) != 0 && len(aesKey) != 32 {
-		return nil, crypto.ErrInvalidKeySize
+	if len(aesKey) != 0 {
+		normalized, err := crypto.NormalizeAESKey(aesKey)
+		if err != nil {
+			return nil, err
+		}
+		aesKey = normalized
 	}
 	abs, err := filepath.Abs(rootDir)
 	if err != nil {

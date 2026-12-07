@@ -338,7 +338,17 @@ func (s *Store) InTx(ctx context.Context, fn func(store.Store) error) error {
 	clone.db = ctxGuardRunner{tx}
 	clone.rawDB = nil
 	clone.ownsDB = false
-	if err := fn(&clone); err != nil {
+	// A panicking callback (including user mutate hooks) aborts the
+	// transaction via the deferred rollback and surfaces as an error
+	// instead of crashing the caller.
+	if err := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("transaction callback panicked: %v", r)
+			}
+		}()
+		return fn(&clone)
+	}(); err != nil {
 		return err
 	}
 	return tx.Commit()

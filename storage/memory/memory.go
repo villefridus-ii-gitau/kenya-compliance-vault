@@ -27,8 +27,12 @@ type BlobStore struct {
 // NewBlobStore creates an in-memory BlobStore. If aesKey is 32 bytes, blobs are
 // encrypted at rest using AES-256-GCM.
 func NewBlobStore(aesKey []byte) (*BlobStore, error) {
-	if len(aesKey) != 0 && len(aesKey) != 32 {
-		return nil, crypto.ErrInvalidKeySize
+	if len(aesKey) != 0 {
+		normalized, err := crypto.NormalizeAESKey(aesKey)
+		if err != nil {
+			return nil, err
+		}
+		aesKey = normalized
 	}
 	var keyCopy []byte
 	if len(aesKey) == 32 {

@@ -80,3 +80,25 @@ func TestTypedMapsSlicesAndCycles(t *testing.T) {
 		t.Fatalf("JSON array was not redacted: %s", RedactJSON(arr))
 	}
 }
+
+func TestNilTokenizerFailsLoudlyInsteadOfReturningCleanText(t *testing.T) {
+	var tk *Tokenizer
+	scope := TokenScope{TenantID: "t1", ActorID: "a1", OperationID: "op1"}
+	if _, err := tk.Tokenize(scope, "hello"); err == nil {
+		t.Fatal("nil tokenizer must error even for clean text")
+	}
+	if _, err := tk.Tokenize(scope, "call 0712345678"); err == nil {
+		t.Fatal("nil tokenizer must error, not panic, for PII text")
+	}
+	tk.Purge() // must not panic
+	if tk.Len() != 0 {
+		t.Fatal("nil tokenizer Len must be 0")
+	}
+	zero := &Tokenizer{}
+	if _, err := zero.Tokenize(scope, "call 0712345678"); err == nil {
+		t.Fatal("zero tokenizer must error")
+	}
+	if zero.Len() != 0 {
+		t.Fatal("zero tokenizer Len must be 0")
+	}
+}

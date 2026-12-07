@@ -99,10 +99,26 @@ type Tokenizer struct {
 
 // NewTokenizer creates a tokenizer with the supplied AES-256 key and TTL.
 // A non-positive TTL uses the ten-minute default.
+// configured reports whether the tokenizer is usable, so a nil receiver
+// (ignored constructor error) or a zero-value Tokenizer fails loudly
+// instead of silently returning clean text or panicking on PII.
+func (t *Tokenizer) configured() bool {
+	return t != nil && len(t.key) == 32 && t.entries != nil
+}
+
+func (t *Tokenizer) nowTime() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
 func NewTokenizer(key []byte, ttl time.Duration) (*Tokenizer, error) {
-	if len(key) != 32 {
+	normalized, err := crypto.NormalizeAESKey(key)
+	if err != nil {
 		return nil, ErrInvalidTokenizerKey
 	}
+	key = normalized
 	if ttl <= 0 {
 		ttl = defaultTokenTTL
 	}
@@ -117,6 +133,9 @@ func NewTokenizer(key []byte, ttl time.Duration) (*Tokenizer, error) {
 // Tokenize replaces detected PII in text with random opaque tokens. Text
 // without PII is returned unchanged and produces no stored mapping.
 func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, error) {
+	if !t.configured() {
+		return TokenizeResult{}, ErrInvalidTokenizerKey
+	}
 	if !scope.valid() {
 		return TokenizeResult{}, ErrEmptyTokenScope
 	}
@@ -175,7 +194,7 @@ func (t *Tokenizer) Tokenize(scope TokenScope, text string) (TokenizeResult, err
 			return TokenizeResult{}, ErrTokenizerFull
 		}
 	}
-	t.entries[handle] = &tokenEntry{scope: scope, values: values, created: t.now()}
+	t.entries[handle] = &tokenEntry{scope: scope, values: values, created: t.nowTime()}
 	return TokenizeResult{ID: handle, Scope: scope, Text: out.String(), Tokens: tokens}, nil
 }
 
@@ -188,6 +207,9 @@ func (t *Tokenizer) RestoreHandle(id string, scope TokenScope, text string) (str
 // Restore substitutes tokens with their original values. A handle can be used
 // once only: the entry is deleted on success, so a replay cannot recover PII.
 func (t *Tokenizer) Restore(result TokenizeResult, scope TokenScope, text string) (string, error) {
+	if !t.configured() {
+		return "", ErrInvalidTokenizerKey
+	}
 	if !scope.valid() || !result.Scope.valid() || !result.Scope.same(scope) {
 		return "", ErrTokenScopeMismatch
 	}
@@ -201,6 +223,9 @@ func (t *Tokenizer) Restore(result TokenizeResult, scope TokenScope, text string
 }
 
 func (t *Tokenizer) restore(id string, scope TokenScope, tokens []string, text string) (string, error) {
+	if !t.configured() {
+		return "", ErrInvalidTokenizerKey
+	}
 	if !scope.valid() {
 		return "", ErrTokenScopeMismatch
 	}
@@ -224,7 +249,7 @@ func (t *Tokenizer) consume(id string, scope TokenScope, tokens []string) (map[s
 	if !ok {
 		return nil, ErrTokenNotFound
 	}
-	if t.now().Sub(entry.created) >= t.ttl {
+	if t.nowTime().Sub(entry.created) >= t.ttl {
 		delete(t.entries, id)
 		return nil, ErrTokenExpired
 	}
@@ -285,6 +310,9 @@ func (t *Tokenizer) restoreText(values map[string][]byte, text string) (string, 
 // Purge removes expired mappings. Call it periodically when the tokenizer is
 // long-lived so stale PII is not retained in memory.
 func (t *Tokenizer) Purge() {
+	if t == nil {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.purgeLocked()
@@ -292,6 +320,9 @@ func (t *Tokenizer) Purge() {
 
 // Len reports the number of live token mappings.
 func (t *Tokenizer) Len() int {
+	if t == nil || t.entries == nil {
+		return 0
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.purgeLocked()
@@ -299,7 +330,10 @@ func (t *Tokenizer) Len() int {
 }
 
 func (t *Tokenizer) purgeLocked() {
-	now := t.now()
+	if t.entries == nil {
+		return
+	}
+	now := t.nowTime()
 	for id, entry := range t.entries {
 		if now.Sub(entry.created) >= t.ttl {
 			delete(t.entries, id)
